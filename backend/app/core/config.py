@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     gemini_api_key: str = ""
     ollama_base_url: str = ""
-    ollama_model: str = "qwen2.5:7b"
+    ollama_model: str = "gemma3:1b"
 
     def upload_path(self) -> Path:
         """Ensure and return the local upload storage directory."""

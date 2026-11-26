@@ -8,6 +8,7 @@ interface MedsTabProps {
   language: AppLanguage;
   prescriptions: PrescriptionItem[];
   canVerifyRx: boolean;
+  isFirstRun?: boolean;
   onUploadFile: (file: File) => Promise<string | null>;
   onLoadSample: (scenario: "allergy_conflict" | "duplicate_paracetamol") => Promise<void>;
   onCreateManualRx: (payload: {
@@ -39,6 +40,7 @@ export function MedsTab({
   language,
   prescriptions,
   canVerifyRx,
+  isFirstRun = false,
   onUploadFile,
   onLoadSample,
   onCreateManualRx,
@@ -96,6 +98,18 @@ export function MedsTab({
 
   return (
     <div className="space-y-6">
+      {isFirstRun && (
+        <div className="rounded-3xl border-2 border-teal-600 bg-teal-50 p-4 text-teal-950 sm:p-5">
+          <p className="text-base font-extrabold sm:text-lg">
+            Step 1: Add Your First Prescription Photo or Medicine
+          </p>
+          <p className="mt-1 text-sm text-teal-900">
+            Upload a prescription photo/PDF or tap &ldquo;Add Medicine Manually&rdquo; below. Next
+            time you open CareRakho, you&apos;ll land directly on your Daily Log & Helpline.
+          </p>
+        </div>
+      )}
+
       {/* Upload & Sample Loader */}
       <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">

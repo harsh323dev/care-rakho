@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertOctagon, HeartPulse, LogIn, LogOut, Mic, Pill, PhoneCall, Users } from "lucide-react";
 import { AuthModal } from "@/components/AuthModal";
 import { FamilyTab } from "@/components/FamilyTab";
@@ -34,6 +34,7 @@ export function CareRakhoApp() {
   const [accessError, setAccessError] = useState<string | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const initialRoutedRef = useRef(false);
 
   useEffect(() => {
     const saved = typeof window !== "undefined" ? window.localStorage.getItem("carerakho_token") : null;
@@ -43,7 +44,12 @@ export function CareRakhoApp() {
   }, []);
 
   const loadAll = useCallback(
-    async (actorOverride?: string, profileOverride?: string, tokenOverride?: string | null) => {
+    async (
+      actorOverride?: string,
+      profileOverride?: string,
+      tokenOverride?: string | null,
+      routeToDefaultTab = false
+    ) => {
       const actorParam = actorOverride ?? actorSlugOrId;
       const effectiveToken = tokenOverride !== undefined ? tokenOverride : authToken;
       const familyHeaders: HeadersInit = effectiveToken
@@ -100,11 +106,19 @@ export function CareRakhoApp() {
 
       setAccessError(null);
       if (todayRes.ok) setTodayData(await todayRes.json());
+      let rxList: PrescriptionItem[] = [];
       if (rxRes.ok) {
         const rxPayload = await rxRes.json();
-        setPrescriptions(rxPayload.prescriptions || []);
+        rxList = rxPayload.prescriptions || [];
+        setPrescriptions(rxList);
       }
       if (tlRes.ok) setTimeline(await tlRes.json());
+
+      // First-time user (0 prescriptions) lands on Rx image upload; returning users land on Daily Log & Helpline
+      if (routeToDefaultTab || !initialRoutedRef.current) {
+        initialRoutedRef.current = true;
+        setActiveTab(rxList.length === 0 ? "meds" : "voice");
+      }
     },
     [actorSlugOrId, authToken]
   );
@@ -294,7 +308,7 @@ export function CareRakhoApp() {
     setAuthToken(token);
     setActorSlugOrId(user.slug);
     setLastVoiceReply(null);
-    await loadAll(user.slug, undefined, token);
+    await loadAll(user.slug, undefined, token, true);
   }
 
   async function handleSignOutToDemo() {
@@ -304,7 +318,7 @@ export function CareRakhoApp() {
     setAuthToken(null);
     setActorSlugOrId("ramesh");
     setLastVoiceReply(null);
-    await loadAll("ramesh", undefined, null);
+    await loadAll("ramesh", undefined, null, true);
   }
 
   async function handleVerifyPrescription(
@@ -372,30 +386,30 @@ export function CareRakhoApp() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-16">
+    <div className="min-h-screen overflow-x-hidden bg-slate-50 pb-24 sm:pb-16">
       {/* Top Bar */}
       <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-5xl flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="mx-auto flex max-w-5xl flex-col gap-3 px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-4 sm:py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-teal-700 text-white">
-              <HeartPulse className="h-6 w-6" />
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-teal-700 text-white sm:h-11 sm:w-11">
+              <HeartPulse className="h-5 w-5 sm:h-6 sm:w-6" />
             </div>
-            <div>
-              <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
+            <div className="min-w-0">
+              <h1 className="truncate text-lg font-extrabold tracking-tight text-slate-900 sm:text-xl">
                 CareRakho{" "}
-                <span className="text-sm font-medium text-teal-700">
+                <span className="text-xs font-medium text-teal-700 sm:text-sm">
                   अपनों का ख्याल, हर कदम पर
                 </span>
               </h1>
-              <p className="text-xs text-slate-500">
+              <p className="truncate text-xs text-slate-500">
                 {systemStatus
-                  ? `AI Mode: ${systemStatus.ai.stt_label}`
+                  ? `AI: ${systemStatus.ai.stt_label}`
                   : "Connecting to CareRakho..."}
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
             {/* Language Switcher */}
             <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs font-bold">
               {(["hinglish", "hi", "en"] as const).map((lang) => (
@@ -414,12 +428,12 @@ export function CareRakhoApp() {
 
             {/* Demo Persona Switcher or Auth Controls */}
             {!authToken ? (
-              <>
+              <div className="flex flex-1 items-center justify-end gap-2 sm:flex-initial">
                 <select
                   aria-label="Active User Persona"
                   value={actorSlugOrId}
                   onChange={(e) => handleActorSwitch(e.target.value)}
-                  className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-800"
+                  className="min-h-[40px] max-w-[165px] flex-1 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 sm:max-w-none sm:px-3 sm:text-sm"
                 >
                   {familyOverview?.users.map((u) => (
                     <option key={u.id} value={u.slug}>
@@ -430,56 +444,56 @@ export function CareRakhoApp() {
                 <button
                   type="button"
                   onClick={() => setAuthModalOpen(true)}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-sm font-bold text-white hover:bg-slate-800"
+                  className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-bold text-white hover:bg-slate-800 sm:px-3.5 sm:text-sm"
                 >
-                  <LogIn className="h-4 w-4" /> Sign Up / Login
+                  <LogIn className="h-4 w-4" /> Sign Up
                 </button>
-              </>
+              </div>
             ) : (
               <div className="flex items-center gap-2">
-                <span className="rounded-xl bg-teal-50 px-3 py-2 text-xs font-bold text-teal-900">
-                  Signed in: {familyOverview?.active_actor?.display_name || actorSlugOrId}
+                <span className="max-w-[140px] truncate rounded-xl bg-teal-50 px-2.5 py-2 text-xs font-bold text-teal-900">
+                  {familyOverview?.active_actor?.display_name || actorSlugOrId}
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOutToDemo}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 sm:px-3"
                 >
-                  <LogOut className="h-4 w-4" /> Demo Mode
+                  <LogOut className="h-4 w-4" /> Demo
                 </button>
               </div>
             )}
           </div>
         </div>
 
-        {/* Navigation Tabs */}
-        <nav className="mx-auto flex max-w-5xl gap-2 px-4 pb-3">
+        {/* Desktop / Tablet Navigation Tabs */}
+        <nav className="mx-auto hidden max-w-5xl gap-2 px-4 pb-3 sm:flex">
           <button
             type="button"
             onClick={() => setActiveTab("voice")}
-            className={`inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl text-sm font-bold transition sm:flex-none sm:px-5 ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
               activeTab === "voice"
                 ? "bg-teal-700 text-white"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
-            <Mic className="h-4 w-4" /> Voice & Today
+            <Mic className="h-4 w-4" /> Daily Log & Helpline
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("meds")}
-            className={`inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl text-sm font-bold transition sm:flex-none sm:px-5 ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
               activeTab === "meds"
                 ? "bg-teal-700 text-white"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
-            <Pill className="h-4 w-4" /> CareRx & Safety
+            <Pill className="h-4 w-4" /> Rx Upload & Safety
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("family")}
-            className={`inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl text-sm font-bold transition sm:flex-none sm:px-5 ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
               activeTab === "family"
                 ? "bg-teal-700 text-white"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
@@ -491,7 +505,7 @@ export function CareRakhoApp() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-5xl px-4 pt-6">
+      <main className="mx-auto max-w-5xl px-3 pt-4 sm:px-4 sm:pt-6">
         {/* Active Safety Disclaimer */}
         <p className="mb-4 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
           <strong>Safety Note:</strong> CareRakho organizes verified prescriptions and flags safety
@@ -522,6 +536,7 @@ export function CareRakhoApp() {
             language={language}
             prescriptions={prescriptions}
             canVerifyRx={Boolean(activeMember?.permissions.can_verify_rx)}
+            isFirstRun={prescriptions.length === 0}
             onUploadFile={handleUploadFile}
             onLoadSample={handleLoadSample}
             onCreateManualRx={handleCreateManualRx}
@@ -544,6 +559,43 @@ export function CareRakhoApp() {
           />
         )}
       </main>
+
+      {/* Mobile-First Sticky Bottom Navigation */}
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-3 border-t border-slate-200 bg-white/95 px-2 py-1.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] backdrop-blur sm:hidden"
+      >
+        <button
+          type="button"
+          onClick={() => setActiveTab("voice")}
+          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-xs font-bold ${
+            activeTab === "voice" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          }`}
+        >
+          <Mic className="h-5 w-5" />
+          <span>Daily & Help</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("meds")}
+          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-xs font-bold ${
+            activeTab === "meds" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          }`}
+        >
+          <Pill className="h-5 w-5" />
+          <span>Rx Upload</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("family")}
+          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-xs font-bold ${
+            activeTab === "family" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          }`}
+        >
+          <Users className="h-5 w-5" />
+          <span>CareCircle</span>
+        </button>
+      </nav>
 
       <AuthModal
         open={authModalOpen}

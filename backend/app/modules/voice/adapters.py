@@ -258,7 +258,7 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
         return deterministic
 
     # If deterministic matcher already found a high-confidence intent, avoid unnecessary LLM latency.
-    if deterministic.confidence >= 0.85:
+    if deterministic.confidence >= 0.70:
         return deterministic
 
     api_key = settings.groq_api_key.strip()
@@ -268,12 +268,12 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
 
     prompt = (
         "Classify this Indian patient voice utterance into strict JSON with keys: "
-        'intent ("confirm_intake"|"report_missed"|"ambiguous_intake"|"report_symptom"|"explain_rx"|"unknown"), '
+        'intent ("confirm_intake"|"report_missed"|"ambiguous_intake"|"report_symptom"|"explain_rx"|"ask_schedule"|"ask_meal_timing"|"ask_profile_health"|"general_health"|"unknown"), '
         'slot_hint ("morning"|"afternoon"|"night"|null), confidence (0..1). '
         f"Utterance: {json.dumps(transcript)}"
     )
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        async with httpx.AsyncClient(timeout=30.0 if not api_key else 12.0) as client:
             if api_key:
                 resp = await client.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -466,24 +466,37 @@ async def answer_patient_query(
     patient_context: dict[str, object],
     settings: Settings,
 ) -> tuple[str, str, str]:
-    """Answer patient-aware or general health questions via Groq/Ollama with deterministic fallback."""
+    """Answer personal schedule/meal/allergy queries deterministically; use LLM for open-ended general health."""
     fallback_en, fallback_hi = build_deterministic_qa_reply(transcript, intent, patient_context)
+    # Never risk LLM hallucination on personal dose schedules, food timing, or allergy lists.
+    if intent in {"ask_schedule", "ask_meal_timing", "ask_profile_health"}:
+        return fallback_en, fallback_hi, "local_patient_context"
+
     api_key = settings.groq_api_key.strip()
     ollama_url = settings.ollama_base_url.strip().rstrip("/")
     if not api_key and not ollama_url:
         return fallback_en, fallback_hi, "local_patient_context"
 
+    compact_context = {
+        "patient": patient_context.get("display_name"),
+        "age": patient_context.get("age"),
+        "conditions": patient_context.get("conditions"),
+        "allergies": patient_context.get("allergies"),
+        "medicines": [
+            f"{r.get('brand_name')} ({r.get('timing_instruction')})"
+            for r in list(patient_context.get("active_regimens") or [])[:5]
+        ],
+    }
     system_prompt = (
-        "You are CareRakho, a warm, safety-first Indian family health assistant. "
-        "Answer the patient's question using ONLY the verified Patient Context below for their personal medicines, doses, food timing, conditions, and allergies. "
-        "For general wellness questions (diet, timing with tea/meals, mild symptoms), give concise, practical, safe guidance and remind them to consult a doctor for persistent symptoms or dose changes. "
-        "Never invent medicines not listed in Patient Context, and never tell a patient to skip or double a prescribed dose. "
-        'Respond strictly in JSON with two string keys: "reply_en" (clear English, max 2 sentences) and "reply_hi" (natural Hindi/Hinglish, max 2 sentences).'
+        "You are CareRakho, a helpful Indian health assistant. "
+        "Give brief, safe, practical wellness advice tailored to the patient's conditions and medicines. "
+        "Never tell a patient to change or stop prescribed doses, and remind them to consult a doctor if symptoms persist. "
+        'Reply strictly as JSON with two keys: "reply_en" (1-2 clear English sentences) and "reply_hi" (1-2 simple Hinglish/Roman-Hindi sentences, e.g. "Halki acidity ke liye gunguna paani piyein aur doctor se salah lein.").'
     )
-    user_prompt = f"Patient Context: {json.dumps(patient_context)}\nPatient Question: {json.dumps(transcript)}"
+    user_prompt = f"Patient: {json.dumps(compact_context)}\nQuestion: {json.dumps(transcript)}"
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=45.0 if not api_key else 15.0) as client:
             if api_key:
                 resp = await client.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -508,6 +521,8 @@ async def answer_patient_query(
                         "model": settings.ollama_model,
                         "stream": False,
                         "format": "json",
+                        "keep_alive": "10m",
+                        "options": {"num_ctx": 1536, "num_predict": 260, "temperature": 0.2},
                         "messages": [
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": user_prompt},

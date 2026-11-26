@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Mic, MicOff, Volume2, CheckCircle2, XCircle, HelpCircle, Send } from "lucide-react";
+import { Mic, MicOff, PhoneCall, Volume2, CheckCircle2, XCircle, HelpCircle, Send } from "lucide-react";
 import type { AppLanguage, DoseEventItem, TodayCareResponse, VoiceTurnResponse } from "@/lib/types";
 
 interface VoiceTabProps {
@@ -231,19 +231,19 @@ export function VoiceTab({
             e.preventDefault();
             handleTextSubmit(inputText);
           }}
-          className="mt-5 flex gap-2"
+          className="mt-5 flex flex-col gap-2 sm:flex-row"
         >
           <input
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder="Type Hindi / Hinglish / English (e.g. Haan subah ki dawai le li)..."
-            className="min-h-[48px] flex-1 rounded-2xl border border-slate-300 px-4 text-base text-slate-900 focus:border-teal-600 focus:outline-none"
+            placeholder="Ask or log in Hindi / Hinglish / English..."
+            className="min-h-[48px] w-full min-w-0 flex-1 rounded-2xl border border-slate-300 px-4 text-base text-slate-900 focus:border-teal-600 focus:outline-none"
           />
           <button
             type="submit"
             disabled={busy || !inputText.trim()}
-            className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-slate-900 px-5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-slate-900 px-5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
           >
             <Send className="h-4 w-4" /> Send
           </button>
@@ -356,18 +356,18 @@ export function VoiceTab({
                 <p className="text-sm text-slate-500">Timing: {dose.timing_instruction}</p>
               </div>
 
-              <div className="flex gap-2">
+              <div className="flex w-full gap-2 sm:w-auto">
                 <button
                   type="button"
                   onClick={() => onDoseAction(dose.id, "confirm")}
-                  className="min-h-[48px] rounded-xl bg-emerald-700 px-4 text-base font-semibold text-white hover:bg-emerald-800"
+                  className="min-h-[48px] flex-1 rounded-xl bg-emerald-700 px-4 text-sm font-semibold text-white hover:bg-emerald-800 sm:flex-initial sm:text-base"
                 >
                   ✓ Haan, Le Li
                 </button>
                 <button
                   type="button"
                   onClick={() => onDoseAction(dose.id, "miss")}
-                  className="min-h-[48px] rounded-xl border border-rose-300 bg-rose-50 px-4 text-base font-semibold text-rose-800 hover:bg-rose-100"
+                  className="min-h-[48px] flex-1 rounded-xl border border-rose-300 bg-rose-50 px-4 text-sm font-semibold text-rose-800 hover:bg-rose-100 sm:flex-initial sm:text-base"
                 >
                   ✕ Missed
                 </button>
@@ -376,6 +376,45 @@ export function VoiceTab({
           ))}
           {(!todayData || todayData.doses.length === 0) && (
             <p className="text-base text-slate-500">No scheduled doses for today yet.</p>
+          )}
+        </div>
+      </section>
+
+      {/* 24x7 Helpline & Family Emergency Strip */}
+      <section className="rounded-3xl border border-rose-200 bg-rose-50/70 p-4 sm:p-6">
+        <div className="flex items-center gap-2 text-rose-900">
+          <PhoneCall className="h-5 w-5 shrink-0" />
+          <h2 className="text-lg font-bold">24×7 Emergency & Health Helpline</h2>
+        </div>
+        <p className="mt-1 text-xs text-rose-800 sm:text-sm">
+          Tap any number below for immediate help in an emergency.
+        </p>
+        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <a
+            href="tel:112"
+            className="inline-flex min-h-[46px] items-center justify-center gap-1.5 rounded-2xl bg-rose-600 px-3 text-sm font-bold text-white hover:bg-rose-700"
+          >
+            <PhoneCall className="h-4 w-4" /> 112 Emergency
+          </a>
+          <a
+            href="tel:108"
+            className="inline-flex min-h-[46px] items-center justify-center gap-1.5 rounded-2xl bg-white px-3 text-sm font-bold text-rose-900 ring-1 ring-rose-300 hover:bg-rose-100"
+          >
+            <PhoneCall className="h-4 w-4" /> 108 Ambulance
+          </a>
+          <a
+            href="tel:104"
+            className="inline-flex min-h-[46px] items-center justify-center gap-1.5 rounded-2xl bg-white px-3 text-sm font-bold text-slate-900 ring-1 ring-slate-300 hover:bg-slate-100"
+          >
+            <PhoneCall className="h-4 w-4" /> 104 Healthline
+          </a>
+          {todayData?.care_profile.emergency_contact && (
+            <a
+              href={`tel:${todayData.care_profile.emergency_contact}`}
+              className="inline-flex min-h-[46px] items-center justify-center gap-1.5 rounded-2xl bg-teal-700 px-3 text-sm font-bold text-white hover:bg-teal-800"
+            >
+              <PhoneCall className="h-4 w-4" /> Family SOS
+            </a>
           )}
         </div>
       </section>
