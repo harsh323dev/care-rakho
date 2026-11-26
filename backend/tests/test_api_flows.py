@@ -393,3 +393,102 @@ async def test_open_source_auth_onboarding_and_manual_rx_flow(
     assert meal_qa.json()["intent"] == "ask_meal_timing"
     assert "Pan-D" in meal_qa.json()["reply_en"]
     assert "before food" in meal_qa.json()["reply_en"].lower()
+
+
+@pytest.mark.asyncio
+async def test_omnichannel_whatsapp_telegram_call_escalation_and_mcp(
+    api_client: AsyncClient,
+) -> None:
+    ramesh_family = await api_client.get(
+        "/api/v1/family/overview", params={"actor_user_id": "ramesh"}
+    )
+    ramesh_id = ramesh_family.json()["active_actor"]["id"]
+    ramesh_profile_id = next(
+        m["care_profile_id"] for m in ramesh_family.json()["members"] if m["slug"] == "ramesh"
+    )
+
+    # 1. WhatsApp prescription photo upload creates pending Rx & logs channel event
+    wa_rx = await api_client.post(
+        "/api/v1/channels/simulate",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "channel": "whatsapp",
+            "message_type": "rx_photo",
+        },
+        files={"file": ("rx_wa.jpg", b"fake-jpeg-bytes", "image/jpeg")},
+    )
+    assert wa_rx.status_code == 200
+    assert wa_rx.json()["channel"] == "whatsapp"
+    assert wa_rx.json()["reference_code"].startswith("RX-")
+
+    # 2. Telegram voice-note / text query answers from patient context
+    tg_qa = await api_client.post(
+        "/api/v1/channels/simulate",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "channel": "telegram",
+            "message_type": "voice_note",
+            "text": "Aaj kaunsi dawai leni hai?",
+        },
+    )
+    assert tg_qa.status_code == 200
+    assert tg_qa.json()["intent"] == "ask_schedule"
+
+    # 3. Reminder dispatch -> ignored -> automatic Voice Call escalation + Caretaker sync
+    rem1 = await api_client.post(
+        "/api/v1/channels/reminders/dispatch",
+        json={
+            "actor_user_id": ramesh_id,
+            "care_profile_id": ramesh_profile_id,
+            "channel": "whatsapp",
+            "simulate_unanswered": False,
+        },
+    )
+    assert rem1.status_code == 200
+    assert rem1.json()["escalation_level"] == 1
+
+    rem2 = await api_client.post(
+        "/api/v1/channels/reminders/dispatch",
+        json={
+            "actor_user_id": ramesh_id,
+            "care_profile_id": ramesh_profile_id,
+            "channel": "whatsapp",
+            "simulate_unanswered": True,
+        },
+    )
+    assert rem2.status_code == 200
+    assert rem2.json()["status"] == "escalated_to_voice_call"
+    assert rem2.json()["escalation_level"] == 2
+    assert rem2.json()["voice_call"] is not None
+
+    # 4. MCP Tool discovery & call + Caretaker Channel & CareMemory sync
+    mcp_tools = await api_client.get("/api/v1/mcp/tools")
+    assert mcp_tools.status_code == 200
+    assert any(t["name"] == "ask_care_assistant" for t in mcp_tools.json()["tools"])
+
+    mcp_res = await api_client.post(
+        "/api/v1/mcp/call",
+        json={
+            "tool_name": "ask_care_assistant",
+            "arguments": {"care_profile_id": ramesh_profile_id, "query": "Abhi khana khalu?"},
+        },
+    )
+    assert mcp_res.status_code == 200
+    assert mcp_res.json()["result"]["intent"] == "ask_meal_timing"
+
+    ch_log = await api_client.get(
+        f"/api/v1/profiles/{ramesh_profile_id}/channels",
+        params={"actor_user_id": ramesh_id},
+    )
+    assert ch_log.status_code == 200
+    channels_seen = {ev["channel"] for ev in ch_log.json()["events"]}
+    assert {"whatsapp", "telegram", "voice_call", "mcp_agent"}.issubset(channels_seen)
+
+    timeline = await api_client.get(
+        f"/api/v1/profiles/{ramesh_profile_id}/timeline",
+        params={"actor_user_id": ramesh_id},
+    )
+    assert timeline.status_code == 200
+    assert any(ev["category"].startswith("channel_") for ev in timeline.json()["events"])

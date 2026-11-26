@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.db.models import AuditLog, Prescription, SafetyAlert, SymptomLog
+from app.db.models import AuditLog, ChannelEvent, Prescription, SafetyAlert, SymptomLog
 from app.modules.carecircle.permissions import assert_profile_access
 
 router = APIRouter(prefix="/api/v1/profiles", tags=["carememory"])
@@ -59,6 +59,16 @@ async def get_care_memory_timeline(
             )
         ).all()
     )
+    channel_events = list(
+        (
+            await db.scalars(
+                select(ChannelEvent)
+                .where(ChannelEvent.care_profile_id == care_profile_id)
+                .order_by(ChannelEvent.created_at.desc())
+                .limit(20)
+            )
+        ).all()
+    )
 
     events: list[dict[str, object]] = []
     for rx in prescriptions:
@@ -97,6 +107,17 @@ async def get_care_memory_timeline(
                 "summary": a.message_en,
                 "provenance": "deterministic_caresafe",
                 "timestamp": a.created_at.isoformat(),
+            }
+        )
+    for c in channel_events:
+        events.append(
+            {
+                "id": c.id,
+                "category": f"channel_{c.channel}",
+                "title": f"{c.channel.replace('_', ' ').title()} ({c.message_type})",
+                "summary": c.inbound_text or c.response_text,
+                "provenance": f"{c.channel}:{c.status}",
+                "timestamp": c.created_at.isoformat(),
             }
         )
 

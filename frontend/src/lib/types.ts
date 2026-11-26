@@ -10,7 +10,27 @@ export interface SystemStatus {
     ollama_enabled: boolean;
     stt_label: string;
     rx_vision_label: string;
+    channels?: {
+      telegram_live: boolean;
+      whatsapp_live: boolean;
+      voice_call_live: boolean;
+      mcp_enabled: boolean;
+    };
   };
+}
+
+export interface ChannelEventItem {
+  id: string;
+  channel: string;
+  direction: string;
+  message_type: string;
+  sender_handle: string;
+  inbound_text: string;
+  intent: string;
+  response_text: string;
+  escalation_level: number;
+  status: string;
+  created_at: string;
 }
 
 export interface FamilyUser {

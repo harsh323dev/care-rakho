@@ -24,6 +24,15 @@ class Settings(BaseSettings):
     ollama_base_url: str = ""
     ollama_model: str = "gemma3:1b"
 
+    # Optional messaging & voice-call channels (zero-key simulator works without these)
+    telegram_bot_token: str = ""
+    whatsapp_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_verify_token: str = "carerakho-verify"
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+
     def upload_path(self) -> Path:
         """Ensure and return the local upload storage directory."""
         path = Path(self.upload_dir)
@@ -69,6 +78,16 @@ class Settings(BaseSettings):
                 )
             ),
             "rx_vision_label": rx_vision_label,
+            "channels": {
+                "telegram_live": bool(self.telegram_bot_token.strip()),
+                "whatsapp_live": bool(self.whatsapp_token.strip() and self.whatsapp_phone_number_id.strip()),
+                "voice_call_live": bool(
+                    self.twilio_account_sid.strip()
+                    and self.twilio_auth_token.strip()
+                    and self.twilio_from_number.strip()
+                ),
+                "mcp_enabled": True,
+            },
         }
 
 

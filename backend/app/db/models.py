@@ -329,3 +329,24 @@ class AuditLog(Base):
     resource_id: Mapped[str] = mapped_column(String(64))
     details_json: Mapped[dict[str, object]] = mapped_column(JSONVariant, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ChannelEvent(Base):
+    """Omnichannel log of WhatsApp, Telegram, Voice Call, and MCP bot interactions."""
+
+    __tablename__ = "channel_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    channel: Mapped[str] = mapped_column(String(32), index=True)  # whatsapp | telegram | voice_call | mcp_agent
+    direction: Mapped[str] = mapped_column(String(16), default="inbound")  # inbound | outbound
+    message_type: Mapped[str] = mapped_column(String(32), default="text")  # text | voice_note | rx_photo | reminder | call_escalation
+    sender_handle: Mapped[str] = mapped_column(String(120), default="patient")
+    inbound_text: Mapped[str] = mapped_column(Text, default="")
+    intent: Mapped[str] = mapped_column(String(48), default="")
+    response_text: Mapped[str] = mapped_column(Text, default="")
+    escalation_level: Mapped[int] = mapped_column(Integer, default=0)  # 0=normal, 1=reminder, 2=voice_call
+    status: Mapped[str] = mapped_column(String(32), default="delivered")  # delivered | awaiting_reply | confirmed | escalated_call
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

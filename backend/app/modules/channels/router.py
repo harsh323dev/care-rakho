@@ -1,0 +1,729 @@
+"""Omnichannel WhatsApp, Telegram, Automated Voice Call, and MCP Tool Bridge routes."""
+
+import hashlib
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.audit import record_audit_log
+from app.core.config import Settings, get_settings
+from app.core.database import get_db
+from app.db.models import (
+    CareProfile,
+    ChannelEvent,
+    Document,
+    DoseEvent,
+    MedicationRegimen,
+    SafetyAlert,
+)
+from app.modules.carecircle.permissions import assert_profile_access
+from app.modules.carerx.adapters import extract_prescription_content
+from app.modules.carerx.router import _create_pending_rx_from_drafts
+from app.modules.voice.router import execute_voice_turn
+
+router = APIRouter(prefix="/api/v1", tags=["channels"])
+
+
+class ReminderDispatchRequest(BaseModel):
+    """Send a dose reminder via WhatsApp/Telegram and escalate to Voice Call if ignored."""
+
+    actor_user_id: str
+    care_profile_id: str
+    channel: str = "whatsapp"  # whatsapp | telegram
+    simulate_unanswered: bool = False
+
+
+class McpCallRequest(BaseModel):
+    """Invoke a CareRakho MCP tool from an external WhatsApp/Telegram/AI agent."""
+
+    tool_name: str
+    arguments: dict[str, Any] = {}
+
+
+async def _send_telegram_reply(chat_id: int | str, text: str, settings: Settings) -> bool:
+    token = settings.telegram_bot_token.strip()
+    if not token:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": text},
+            )
+            return resp.is_success
+    except Exception:
+        return False
+
+
+async def _download_telegram_file(file_id: str, settings: Settings) -> tuple[bytes, str] | None:
+    token = settings.telegram_bot_token.strip()
+    if not token:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            meta = await client.get(
+                f"https://api.telegram.org/bot{token}/getFile",
+                params={"file_id": file_id},
+            )
+            meta.raise_for_status()
+            file_path = meta.json()["result"]["file_path"]
+            dl = await client.get(f"https://api.telegram.org/file/bot{token}/{file_path}")
+            dl.raise_for_status()
+            return dl.content, Path(file_path).name
+    except Exception:
+        return None
+
+
+async def _send_whatsapp_reply(to_number: str, text: str, settings: Settings) -> bool:
+    token = settings.whatsapp_token.strip()
+    phone_id = settings.whatsapp_phone_number_id.strip()
+    if not token or not phone_id:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"https://graph.facebook.com/v20.0/{phone_id}/messages",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "messaging_product": "whatsapp",
+                    "to": to_number,
+                    "type": "text",
+                    "text": {"body": text},
+                },
+            )
+            return resp.is_success
+    except Exception:
+        return False
+
+
+async def _place_twilio_voice_call(to_number: str, twiml_message: str, settings: Settings) -> bool:
+    sid = settings.twilio_account_sid.strip()
+    auth_token = settings.twilio_auth_token.strip()
+    from_num = settings.twilio_from_number.strip()
+    if not sid or not auth_token or not from_num or not to_number.startswith("+"):
+        return False
+    twiml = (
+        f'<Response><Say language="hi-IN">{twiml_message}</Say>'
+        '<Say language="en-IN">Please take your scheduled medicine or reply on WhatsApp.</Say></Response>'
+    )
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Calls.json",
+                auth=(sid, auth_token),
+                data={"To": to_number, "From": from_num, "Twiml": twiml},
+            )
+            return resp.is_success
+    except Exception:
+        return False
+
+
+async def _ingest_channel_rx_photo(
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    care_profile_id: str,
+    actor_user_id: str,
+    file_bytes: bytes,
+    filename: str,
+    content_type: str,
+    channel: str,
+    sender_handle: str,
+) -> dict[str, object]:
+    """Save a prescription photo sent over WhatsApp/Telegram, extract via CareRx, and log event."""
+    checksum = hashlib.sha256(file_bytes).hexdigest()
+    safe_name = Path(filename or "whatsapp_rx.jpg").name
+    stored_path = settings.upload_path() / f"{checksum[:12]}_{safe_name}"
+    stored_path.write_bytes(file_bytes)
+
+    doc = Document(
+        care_profile_id=care_profile_id,
+        doc_type="prescription",
+        filename=safe_name,
+        storage_path=str(stored_path),
+        sha256=checksum,
+        provenance=f"{channel}_upload",
+        uploaded_by_user_id=actor_user_id,
+    )
+    db.add(doc)
+    await db.flush()
+
+    extraction = await extract_prescription_content(file_bytes, safe_name, content_type, settings)
+    rx = await _create_pending_rx_from_drafts(
+        db,
+        care_profile_id=care_profile_id,
+        actor_user_id=actor_user_id,
+        document_id=doc.id,
+        doctor_name=extraction.doctor_name,
+        clinic_name=f"{channel.title()} Upload ({sender_handle})",
+        clinic_phone=extraction.clinic_phone,
+        extraction_source=f"{channel}_{extraction.extraction_source}",
+        notes=extraction.notice or "Received via messaging bot.",
+        drafts=extraction.regimens,
+    )
+
+    reply_hi = (
+        f"Dhanyavaad! Aapki parchi ({rx.reference_code}) CareRakho par save ho gayi hai. "
+        "Caretaker ya aap website par isey verify karke schedule chalu kar sakte hain."
+    )
+    reply_en = (
+        f"Received! Prescription {rx.reference_code} is saved safely. "
+        "Review and activate the schedule on the CareRakho Caretaker dashboard."
+    )
+
+    event = ChannelEvent(
+        care_profile_id=care_profile_id,
+        channel=channel,
+        direction="inbound",
+        message_type="rx_photo",
+        sender_handle=sender_handle,
+        inbound_text=f"[Rx Photo: {safe_name}]",
+        intent="rx_photo_upload",
+        response_text=f"{reply_hi} | {reply_en}",
+        escalation_level=0,
+        status="delivered",
+    )
+    db.add(event)
+    await db.commit()
+    return {
+        "channel": channel,
+        "message_type": "rx_photo",
+        "prescription_id": rx.id,
+        "reference_code": rx.reference_code,
+        "extraction_source": extraction.extraction_source,
+        "reply_hi": reply_hi,
+        "reply_en": reply_en,
+        "event_id": event.id,
+    }
+
+
+async def _resolve_default_profile(db: AsyncSession, care_profile_id: str | None) -> tuple[CareProfile, str]:
+    if care_profile_id:
+        prof = await db.get(CareProfile, care_profile_id)
+        if prof is not None:
+            return prof, prof.owner_user_id
+    prof = await db.scalar(select(CareProfile).order_by(CareProfile.created_at))
+    if prof is None:
+        raise HTTPException(status_code=404, detail="No CareProfile found.")
+    return prof, prof.owner_user_id
+
+
+@router.get("/profiles/{care_profile_id}/channels")
+async def list_channel_events(
+    care_profile_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """List WhatsApp, Telegram, Voice Call, and MCP history for caretaker monitoring."""
+    await assert_profile_access(
+        db, actor_user_id, care_profile_id, required_permission="can_view_adherence"
+    )
+    events = list(
+        (
+            await db.scalars(
+                select(ChannelEvent)
+                .where(ChannelEvent.care_profile_id == care_profile_id)
+                .order_by(ChannelEvent.created_at.desc())
+                .limit(40)
+            )
+        ).all()
+    )
+    return {
+        "care_profile_id": care_profile_id,
+        "events": [
+            {
+                "id": ev.id,
+                "channel": ev.channel,
+                "direction": ev.direction,
+                "message_type": ev.message_type,
+                "sender_handle": ev.sender_handle,
+                "inbound_text": ev.inbound_text,
+                "intent": ev.intent,
+                "response_text": ev.response_text,
+                "escalation_level": ev.escalation_level,
+                "status": ev.status,
+                "created_at": ev.created_at.isoformat(),
+            }
+            for ev in events
+        ],
+    }
+
+
+@router.post("/channels/simulate")
+async def simulate_channel_message(
+    care_profile_id: str = Form(...),
+    actor_user_id: str = Form(...),
+    channel: str = Form("whatsapp"),  # whatsapp | telegram
+    message_type: str = Form("text"),  # text | voice_note | rx_photo
+    text: str = Form(""),
+    sender_handle: str = Form("+91-98XXXXXX10"),
+    file: UploadFile | None = File(default=None),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Process a WhatsApp or Telegram text, voice note, or prescription photo and sync to website."""
+    await assert_profile_access(
+        db, actor_user_id, care_profile_id, required_permission="can_view_adherence"
+    )
+    clean_channel = channel if channel in {"whatsapp", "telegram"} else "whatsapp"
+
+    if message_type == "rx_photo":
+        if file is None:
+            raise HTTPException(status_code=400, detail="Attach a prescription image or PDF.")
+        file_bytes = await file.read()
+        if not file_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded prescription file is empty.")
+        return await _ingest_channel_rx_photo(
+            db=db,
+            settings=settings,
+            care_profile_id=care_profile_id,
+            actor_user_id=actor_user_id,
+            file_bytes=file_bytes,
+            filename=file.filename or "rx_photo.jpg",
+            content_type=file.content_type or "image/jpeg",
+            channel=clean_channel,
+            sender_handle=sender_handle,
+        )
+
+    audio_bytes = await file.read() if (message_type == "voice_note" and file is not None and not text.strip()) else None
+    voice_res = await execute_voice_turn(
+        db=db,
+        settings=settings,
+        care_profile_id=care_profile_id,
+        actor_user_id=actor_user_id,
+        transcript=text,
+        audio_bytes=audio_bytes,
+        audio_filename=(file.filename if file else None) or "voice_note.ogg",
+    )
+
+    reply_hi = str(voice_res.get("reply_hi") or "")
+    reply_en = str(voice_res.get("reply_en") or "")
+    intent = str(voice_res.get("intent") or "unknown")
+
+    event = ChannelEvent(
+        care_profile_id=care_profile_id,
+        channel=clean_channel,
+        direction="inbound",
+        message_type=message_type,
+        sender_handle=sender_handle,
+        inbound_text=str(voice_res.get("transcript") or text or "[Voice Note]"),
+        intent=intent,
+        response_text=f"{reply_hi} | {reply_en}",
+        escalation_level=2 if voice_res.get("is_urgent") else 0,
+        status="escalated_call" if voice_res.get("is_urgent") else "delivered",
+    )
+    db.add(event)
+    await db.commit()
+
+    return {
+        "event_id": event.id,
+        "channel": clean_channel,
+        "message_type": message_type,
+        **voice_res,
+    }
+
+
+@router.post("/channels/reminders/dispatch")
+async def dispatch_reminder_or_escalate(
+    payload: ReminderDispatchRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Send dose reminder over WhatsApp/Telegram; auto-escalate to Voice Call if ignored/unapproved."""
+    profile: CareProfile = await assert_profile_access(
+        db, payload.actor_user_id, payload.care_profile_id, required_permission="can_view_adherence"
+    )
+    clean_channel = payload.channel if payload.channel in {"whatsapp", "telegram"} else "whatsapp"
+    today = date.today()
+
+    pending_doses = list(
+        (
+            await db.scalars(
+                select(DoseEvent).where(
+                    DoseEvent.care_profile_id == payload.care_profile_id,
+                    DoseEvent.scheduled_date == today,
+                    DoseEvent.status.in_(["scheduled", "unconfirmed_intake"]),
+                )
+            )
+        ).all()
+    )
+    if not pending_doses:
+        return {
+            "status": "no_pending_doses",
+            "escalation_level": 0,
+            "message": "All scheduled doses for today are already confirmed or missed.",
+        }
+
+    regimens = list(
+        (
+            await db.scalars(
+                select(MedicationRegimen).where(MedicationRegimen.care_profile_id == payload.care_profile_id)
+            )
+        ).all()
+    )
+    reg_map = {r.id: r for r in regimens}
+    med_list = ", ".join(
+        f"{reg_map[d.regimen_id].brand_name} ({d.slot_label})"
+        for d in pending_doses
+        if d.regimen_id in reg_map
+    )
+
+    # Check if an unanswered Stage 1 reminder already exists today
+    prior_unanswered = await db.scalar(
+        select(ChannelEvent).where(
+            ChannelEvent.care_profile_id == payload.care_profile_id,
+            ChannelEvent.message_type == "reminder",
+            ChannelEvent.status == "awaiting_reply",
+        )
+    )
+
+    should_escalate_call = payload.simulate_unanswered or prior_unanswered is not None
+    reminder_text = (
+        f"Namaste {profile.display_name} ji! Aaj ki dawai ({med_list}) lene ka samay ho gaya hai. "
+        "Kripya 'Haan le li' likhein ya voice note bhejein."
+    )
+
+    reminder_ev = ChannelEvent(
+        care_profile_id=payload.care_profile_id,
+        channel=clean_channel,
+        direction="outbound",
+        message_type="reminder",
+        sender_handle="CareRakho Bot",
+        inbound_text="",
+        intent="dose_reminder",
+        response_text=reminder_text,
+        escalation_level=1,
+        status="escalated_call" if should_escalate_call else "awaiting_reply",
+    )
+    db.add(reminder_ev)
+    await db.flush()
+
+    call_event_payload = None
+    if should_escalate_call:
+        if prior_unanswered is not None:
+            prior_unanswered.status = "escalated_call"
+
+        call_script = (
+            f"Namaste {profile.display_name} ji, CareRakho se automated health call hai. "
+            f"Aapne WhatsApp/Telegram reminder ka jawab nahi diya. Kripya apni {med_list} le lein aur "
+            "confirm karne ke liye 1 dabayein ya message bhejein."
+        )
+        live_called = await _place_twilio_voice_call(profile.emergency_contact, call_script, settings)
+        call_ev = ChannelEvent(
+            care_profile_id=payload.care_profile_id,
+            channel="voice_call",
+            direction="outbound",
+            message_type="call_escalation",
+            sender_handle="CareRakho Auto-Caller",
+            inbound_text="Unanswered message reminder escalation",
+            intent="voice_call_reminder",
+            response_text=call_script,
+            escalation_level=2,
+            status="delivered" if live_called else "escalated_call",
+        )
+        db.add(call_ev)
+        db.add(
+            SafetyAlert(
+                care_profile_id=payload.care_profile_id,
+                alert_type="missed_dose",
+                severity="warning",
+                title=f"Auto-Call Triggered: {profile.display_name} Ignored Reminder",
+                message_en=(
+                    f"{profile.display_name} did not approve the {clean_channel.title()} reminder for {med_list}. "
+                    "CareRakho placed an automated reminder voice call."
+                ),
+                message_hi=(
+                    f"{profile.display_name} ne {clean_channel.title()} par {med_list} ka reminder approve nahi kiya. "
+                    "CareRakho ne automated reminder call trigger ki hai."
+                ),
+                source_citation="CareRakho Omnichannel Escalation Engine",
+            )
+        )
+        await db.flush()
+        call_event_payload = {
+            "event_id": call_ev.id,
+            "live_twilio_placed": live_called,
+            "call_script": call_script,
+        }
+
+    await record_audit_log(
+        db,
+        actor_user_id=payload.actor_user_id,
+        care_profile_id=payload.care_profile_id,
+        action="channel_reminder_escalated" if should_escalate_call else "channel_reminder_sent",
+        resource_type="channel_event",
+        resource_id=reminder_ev.id,
+        details={"channel": clean_channel, "escalated_to_call": should_escalate_call},
+    )
+    await db.commit()
+    return {
+        "status": "escalated_to_voice_call" if should_escalate_call else "reminder_sent",
+        "escalation_level": 2 if should_escalate_call else 1,
+        "channel": clean_channel,
+        "reminder_text": reminder_text,
+        "voice_call": call_event_payload,
+    }
+
+
+@router.post("/channels/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    care_profile_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Receive real Telegram Bot updates (text, voice notes, Rx photos) and reply via Bot API."""
+    update = await request.json()
+    msg = update.get("message") or update.get("edited_message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    if chat_id is None:
+        return {"ok": True, "ignored": True}
+
+    profile, owner_id = await _resolve_default_profile(db, care_profile_id)
+    sender = f"tg:{chat_id}"
+
+    if msg.get("photo"):
+        largest = msg["photo"][-1]
+        downloaded = await _download_telegram_file(largest["file_id"], settings)
+        if downloaded:
+            file_bytes, fname = downloaded
+            res = await _ingest_channel_rx_photo(
+                db=db,
+                settings=settings,
+                care_profile_id=profile.id,
+                actor_user_id=owner_id,
+                file_bytes=file_bytes,
+                filename=fname,
+                content_type="image/jpeg",
+                channel="telegram",
+                sender_handle=sender,
+            )
+            await _send_telegram_reply(chat_id, f"{res['reply_hi']}\n\n{res['reply_en']}", settings)
+            return {"ok": True, **res}
+
+    audio_bytes: bytes | None = None
+    audio_name = "voice.ogg"
+    if msg.get("voice"):
+        downloaded = await _download_telegram_file(msg["voice"]["file_id"], settings)
+        if downloaded:
+            audio_bytes, audio_name = downloaded
+
+    text = str(msg.get("text") or msg.get("caption") or "").strip()
+    voice_res = await execute_voice_turn(
+        db=db,
+        settings=settings,
+        care_profile_id=profile.id,
+        actor_user_id=owner_id,
+        transcript=text,
+        audio_bytes=audio_bytes,
+        audio_filename=audio_name,
+    )
+    reply_msg = f"{voice_res.get('reply_hi', '')}\n\n{voice_res.get('reply_en', '')}".strip()
+    db.add(
+        ChannelEvent(
+            care_profile_id=profile.id,
+            channel="telegram",
+            direction="inbound",
+            message_type="voice_note" if audio_bytes else "text",
+            sender_handle=sender,
+            inbound_text=str(voice_res.get("transcript") or text),
+            intent=str(voice_res.get("intent") or ""),
+            response_text=reply_msg,
+            escalation_level=2 if voice_res.get("is_urgent") else 0,
+            status="escalated_call" if voice_res.get("is_urgent") else "delivered",
+        )
+    )
+    await db.commit()
+    await _send_telegram_reply(chat_id, reply_msg, settings)
+    return {"ok": True, "reply": reply_msg}
+
+
+@router.get("/channels/whatsapp/webhook")
+async def whatsapp_verify_webhook(
+    hub_mode: str = Query(default="", alias="hub.mode"),
+    hub_verify_token: str = Query(default="", alias="hub.verify_token"),
+    hub_challenge: str = Query(default="", alias="hub.challenge"),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """Meta WhatsApp Cloud API webhook verification challenge."""
+    if hub_mode == "subscribe" and hub_verify_token == settings.whatsapp_verify_token:
+        return Response(content=hub_challenge, media_type="text/plain")
+    raise HTTPException(status_code=403, detail="Invalid WhatsApp verify token.")
+
+
+@router.post("/channels/whatsapp/webhook")
+async def whatsapp_inbound_webhook(
+    request: Request,
+    care_profile_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Receive Meta WhatsApp Cloud API messages and deliver CareRakho answers back."""
+    payload = await request.json()
+    profile, owner_id = await _resolve_default_profile(db, care_profile_id)
+    entries = payload.get("entry") or []
+    for entry in entries:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            for msg in value.get("messages") or []:
+                from_num = str(msg.get("from") or "whatsapp-user")
+                text = str((msg.get("text") or {}).get("body") or "").strip()
+                if not text:
+                    text = "Aaj kaunsi dawai leni hai?"
+                voice_res = await execute_voice_turn(
+                    db=db,
+                    settings=settings,
+                    care_profile_id=profile.id,
+                    actor_user_id=owner_id,
+                    transcript=text,
+                )
+                reply_msg = f"{voice_res.get('reply_hi', '')}\n\n{voice_res.get('reply_en', '')}".strip()
+                db.add(
+                    ChannelEvent(
+                        care_profile_id=profile.id,
+                        channel="whatsapp",
+                        direction="inbound",
+                        message_type=str(msg.get("type") or "text"),
+                        sender_handle=from_num,
+                        inbound_text=text,
+                        intent=str(voice_res.get("intent") or ""),
+                        response_text=reply_msg,
+                        escalation_level=2 if voice_res.get("is_urgent") else 0,
+                        status="escalated_call" if voice_res.get("is_urgent") else "delivered",
+                    )
+                )
+                await db.commit()
+                await _send_whatsapp_reply(from_num, reply_msg, settings)
+    return {"status": "received"}
+
+
+@router.post("/channels/voice-call/twiml")
+async def voice_call_twiml(
+    care_profile_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Return bilingual TwiML voice prompt for automated reminder phone calls."""
+    profile, _ = await _resolve_default_profile(db, care_profile_id)
+    twiml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Response><Say language="hi-IN">Namaste {profile.display_name} ji, CareRakho se dawai reminder call hai. '
+        'Kripya apni aaj ki dawai le lein aur WhatsApp ya website par confirm karein.</Say></Response>'
+    )
+    return Response(content=twiml, media_type="application/xml")
+
+
+@router.get("/mcp/tools")
+async def list_mcp_tools() -> dict[str, object]:
+    """Expose CareRakho domain tools in MCP-compatible schema for external bots/agents."""
+    return {
+        "server": "carerakho-mcp",
+        "version": "1.0.0",
+        "tools": [
+            {
+                "name": "ask_care_assistant",
+                "description": "Answer patient schedule, food-timing, allergy, or health queries via CareSafe + patient context.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "care_profile_id": {"type": "string"},
+                        "query": {"type": "string"},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "trigger_reminder_escalation",
+                "description": "Dispatch WhatsApp/Telegram dose reminder and escalate to automated voice call if unanswered.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "care_profile_id": {"type": "string"},
+                        "channel": {"type": "string", "enum": ["whatsapp", "telegram"]},
+                        "simulate_unanswered": {"type": "boolean"},
+                    },
+                },
+            },
+            {
+                "name": "get_caretaker_channel_log",
+                "description": "Fetch omnichannel WhatsApp, Telegram, and voice call history for caretaker visibility.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"care_profile_id": {"type": "string"}},
+                },
+            },
+        ],
+    }
+
+
+@router.post("/mcp/call")
+async def invoke_mcp_tool(
+    payload: McpCallRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Execute a CareRakho MCP tool call and track it in ChannelEvent for caretaker visibility."""
+    args = payload.arguments or {}
+    profile, owner_id = await _resolve_default_profile(db, args.get("care_profile_id"))
+
+    if payload.tool_name == "ask_care_assistant":
+        query = str(args.get("query") or "").strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="Argument 'query' is required.")
+        res = await execute_voice_turn(
+            db=db,
+            settings=settings,
+            care_profile_id=profile.id,
+            actor_user_id=owner_id,
+            transcript=query,
+        )
+        db.add(
+            ChannelEvent(
+                care_profile_id=profile.id,
+                channel="mcp_agent",
+                direction="inbound",
+                message_type="text",
+                sender_handle="MCP Client",
+                inbound_text=query,
+                intent=str(res.get("intent") or ""),
+                response_text=f"{res.get('reply_hi', '')} | {res.get('reply_en', '')}",
+                escalation_level=2 if res.get("is_urgent") else 0,
+                status="delivered",
+            )
+        )
+        await db.commit()
+        return {"tool": payload.tool_name, "result": res}
+
+    if payload.tool_name == "trigger_reminder_escalation":
+        res = await dispatch_reminder_or_escalate(
+            ReminderDispatchRequest(
+                actor_user_id=owner_id,
+                care_profile_id=profile.id,
+                channel=str(args.get("channel") or "whatsapp"),
+                simulate_unanswered=bool(args.get("simulate_unanswered", False)),
+            ),
+            db=db,
+            settings=settings,
+        )
+        return {"tool": payload.tool_name, "result": res}
+
+    if payload.tool_name == "get_caretaker_channel_log":
+        res = await list_channel_events(profile.id, actor_user_id=owner_id, db=db)
+        return {"tool": payload.tool_name, "result": res}
+
+    raise HTTPException(status_code=404, detail=f"Unknown MCP tool: {payload.tool_name}")

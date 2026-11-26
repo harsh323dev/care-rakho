@@ -13,6 +13,7 @@ from app.modules.carecircle.router import router as carecircle_router
 from app.modules.carememory.router import router as carememory_router
 from app.modules.carerecovery.router import router as carerecovery_router
 from app.modules.carerx.router import router as carerx_router
+from app.modules.channels.router import router as channels_router
 from app.modules.voice.router import router as voice_router
 
 
@@ -52,6 +53,7 @@ def create_app() -> FastAPI:
     application.include_router(carerx_router)
     application.include_router(voice_router)
     application.include_router(carememory_router)
+    application.include_router(channels_router)
 
     @application.get("/healthz", tags=["system"])
     async def healthz() -> dict[str, str]:

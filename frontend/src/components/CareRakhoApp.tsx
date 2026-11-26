@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertOctagon, HeartPulse, LogIn, LogOut, Mic, Pill, PhoneCall, Users } from "lucide-react";
+import { AlertOctagon, Bot, HeartPulse, LogIn, LogOut, Mic, Pill, PhoneCall, Users } from "lucide-react";
 import { AuthModal } from "@/components/AuthModal";
+import { ChannelsTab } from "@/components/ChannelsTab";
 import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
 import { VoiceTab } from "@/components/VoiceTab";
@@ -10,12 +11,14 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
 import type {
   AppLanguage,
   CaregiverGrant,
+  ChannelEventItem,
   FamilyOverviewResponse,
   PrescriptionItem,
   SystemStatus,
@@ -24,7 +27,7 @@ import type {
   VoiceTurnResponse,
 } from "@/lib/types";
 
-type ActiveTab = "voice" | "meds" | "family";
+type ActiveTab = "voice" | "meds" | "family" | "channels";
 
 export function CareRakhoApp() {
   const [language, setLanguage] = useState<AppLanguage>("hinglish");
@@ -41,6 +44,8 @@ export function CareRakhoApp() {
   const [accessError, setAccessError] = useState<string | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [channelEvents, setChannelEvents] = useState<ChannelEventItem[]>([]);
   const initialRoutedRef = useRef(false);
 
   const loadAll = useCallback(
@@ -94,7 +99,7 @@ export function CareRakhoApp() {
       setSelectedProfileId(targetProfileId);
       if (!actorId || !targetProfileId) return;
 
-      const [todayRes, rxRes, tlRes] = await Promise.all([
+      const [todayRes, rxRes, tlRes, chRes] = await Promise.all([
         fetch(
           `/api/v1/profiles/${targetProfileId}/today?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
@@ -107,6 +112,10 @@ export function CareRakhoApp() {
           `/api/v1/profiles/${targetProfileId}/timeline?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
         ),
+        fetch(
+          `/api/v1/profiles/${targetProfileId}/channels?actor_user_id=${encodeURIComponent(actorId)}`,
+          { cache: "no-store" }
+        ),
       ]);
 
       if (todayRes.status === 403 || rxRes.status === 403) {
@@ -114,6 +123,7 @@ export function CareRakhoApp() {
         setTodayData(null);
         setPrescriptions([]);
         setTimeline(null);
+        setChannelEvents([]);
         return;
       }
 
@@ -126,6 +136,10 @@ export function CareRakhoApp() {
         setPrescriptions(rxList);
       }
       if (tlRes.ok) setTimeline(await tlRes.json());
+      if (chRes.ok) {
+        const chPayload = await chRes.json();
+        setChannelEvents(chPayload.events || []);
+      }
 
       // First-time user (0 prescriptions) lands on Rx image upload; returning users land on Daily Log & Helpline
       if (routeToDefaultTab || !initialRoutedRef.current) {
@@ -311,6 +325,53 @@ export function CareRakhoApp() {
     return null;
   }
 
+  async function handleSimulateChannelMessage(payload: {
+    channel: "whatsapp" | "telegram";
+    message_type: "text" | "voice_note" | "rx_photo";
+    text?: string;
+    file?: File;
+  }): Promise<{ reply_hi?: string; reply_en?: string; error?: string }> {
+    if (!activeActorId || !selectedProfileId) return { error: "No active profile." };
+    const form = new FormData();
+    form.set("care_profile_id", selectedProfileId);
+    form.set("actor_user_id", activeActorId);
+    form.set("channel", payload.channel);
+    form.set("message_type", payload.message_type);
+    if (payload.text) form.set("text", payload.text);
+    if (payload.file) form.set("file", payload.file);
+
+    const res = await fetch("/api/v1/channels/simulate", { method: "POST", body: form });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { error: data.detail || "Channel simulation failed." };
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return { reply_hi: data.reply_hi, reply_en: data.reply_en };
+  }
+
+  async function handleDispatchChannelReminder(payload: {
+    channel: "whatsapp" | "telegram";
+    simulate_unanswered: boolean;
+  }): Promise<{ status?: string; reminder_text?: string; call_script?: string; error?: string }> {
+    if (!activeActorId || !selectedProfileId) return { error: "No active profile." };
+    const res = await fetch("/api/v1/channels/reminders/dispatch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor_user_id: activeActorId,
+        care_profile_id: selectedProfileId,
+        channel: payload.channel,
+        simulate_unanswered: payload.simulate_unanswered,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { error: data.detail || "Reminder dispatch failed." };
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return {
+      status: data.status,
+      reminder_text: data.reminder_text,
+      call_script: data.voice_call?.call_script,
+    };
+  }
+
   async function handleAuthenticated(
     token: string,
     user: { id: string; slug: string; display_name: string }
@@ -320,6 +381,7 @@ export function CareRakhoApp() {
     }
     setAuthToken(token);
     setActorSlugOrId(user.slug);
+    setSelectedProfileId("");
     setLastVoiceReply(null);
     await loadAll(user.slug, undefined, token, true);
   }
@@ -328,7 +390,13 @@ export function CareRakhoApp() {
     if (typeof window !== "undefined") {
       window.localStorage.removeItem("carerakho_token");
     }
+    setProfileMenuOpen(false);
     setAuthToken(null);
+    setSelectedProfileId("");
+    setTodayData(null);
+    setPrescriptions([]);
+    setTimeline(null);
+    setChannelEvents([]);
     setActorSlugOrId("ramesh");
     setLastVoiceReply(null);
     await loadAll("ramesh", undefined, null, true);
@@ -466,17 +534,26 @@ export function CareRakhoApp() {
               </div>
             ) : (
               <div className="flex items-center gap-2">
-                <span className="max-w-[140px] truncate rounded-xl bg-teal-50 px-2.5 py-2 text-xs font-bold text-teal-900">
-                  {familyOverview?.active_actor?.display_name || actorSlugOrId}
-                </span>
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={handleSignOutToDemo}
-                  className="min-h-[40px]"
+                  onClick={() => setProfileMenuOpen(true)}
+                  className="min-h-[40px] max-w-[160px] bg-teal-50 text-teal-900 hover:bg-teal-100"
                 >
-                  <LogOut className="h-4 w-4" /> Demo
+                  <Users className="h-4 w-4 shrink-0" />
+                  <span className="truncate">
+                    {familyOverview?.active_actor?.display_name || actorSlugOrId}
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={handleSignOutToDemo}
+                  className="min-h-[40px] shrink-0"
+                >
+                  <LogOut className="h-4 w-4" /> Log Out
                 </Button>
               </div>
             )}
@@ -506,6 +583,17 @@ export function CareRakhoApp() {
             }`}
           >
             <Pill className="h-4 w-4" /> Rx Upload & Safety
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("channels")}
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
+              activeTab === "channels"
+                ? "bg-teal-700 text-white"
+                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+            }`}
+          >
+            <Bot className="h-4 w-4" /> Bot & Calls
           </button>
           <button
             type="button"
@@ -561,6 +649,17 @@ export function CareRakhoApp() {
           />
         )}
 
+        {activeTab === "channels" && (
+          <ChannelsTab
+            language={language}
+            patientName={activeMember?.display_name || familyOverview?.active_actor?.display_name || "Patient"}
+            channelEvents={channelEvents}
+            systemStatus={systemStatus}
+            onSimulateMessage={handleSimulateChannelMessage}
+            onDispatchReminder={handleDispatchChannelReminder}
+          />
+        )}
+
         {activeTab === "family" && (
           <FamilyTab
             language={language}
@@ -580,22 +679,22 @@ export function CareRakhoApp() {
       {/* Mobile-First Sticky Bottom Navigation */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-3 border-t border-slate-200 bg-white/95 px-2 py-1.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] backdrop-blur sm:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-slate-200 bg-white/95 px-1.5 py-1.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] backdrop-blur sm:hidden"
       >
         <button
           type="button"
           onClick={() => setActiveTab("voice")}
-          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-xs font-bold ${
+          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
             activeTab === "voice" ? "bg-teal-50 text-teal-800" : "text-slate-600"
           }`}
         >
           <Mic className="h-5 w-5" />
-          <span>Daily & Help</span>
+          <span>Daily</span>
         </button>
         <button
           type="button"
           onClick={() => setActiveTab("meds")}
-          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-xs font-bold ${
+          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
             activeTab === "meds" ? "bg-teal-50 text-teal-800" : "text-slate-600"
           }`}
         >
@@ -604,8 +703,18 @@ export function CareRakhoApp() {
         </button>
         <button
           type="button"
+          onClick={() => setActiveTab("channels")}
+          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
+            activeTab === "channels" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          }`}
+        >
+          <Bot className="h-5 w-5" />
+          <span>Bot & Call</span>
+        </button>
+        <button
+          type="button"
           onClick={() => setActiveTab("family")}
-          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-xs font-bold ${
+          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
             activeTab === "family" ? "bg-teal-50 text-teal-800" : "text-slate-600"
           }`}
         >
@@ -613,6 +722,50 @@ export function CareRakhoApp() {
           <span>CareCircle</span>
         </button>
       </nav>
+
+      {/* Account Profile Menu Dialog */}
+      <Dialog open={profileMenuOpen} onOpenChange={setProfileMenuOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{familyOverview?.active_actor?.display_name || "Your Profile"}</DialogTitle>
+            <DialogDescription>
+              Handle: @{familyOverview?.active_actor?.slug || actorSlugOrId} • Signed-in Account
+            </DialogDescription>
+          </DialogHeader>
+          <div className="mt-4 space-y-2">
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full justify-start"
+              onClick={() => {
+                setProfileMenuOpen(false);
+                setActiveTab("family");
+              }}
+            >
+              <Users className="h-4 w-4" /> Manage Family Members & Allergies
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full justify-start"
+              onClick={() => {
+                setProfileMenuOpen(false);
+                setActiveTab("channels");
+              }}
+            >
+              <Bot className="h-4 w-4" /> Open WhatsApp / Telegram & Call Hub
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              className="w-full"
+              onClick={handleSignOutToDemo}
+            >
+              <LogOut className="h-4 w-4" /> Log Out to Demo Mode
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <AuthModal
         open={authModalOpen}

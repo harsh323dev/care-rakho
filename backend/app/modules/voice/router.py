@@ -29,18 +29,18 @@ from app.modules.voice.adapters import (
 router = APIRouter(prefix="/api/v1/voice", tags=["voice"])
 
 
-@router.post("/turn")
-async def process_voice_turn(
-    care_profile_id: str = Form(...),
-    actor_user_id: str = Form(...),
-    language: str = Form("hinglish"),
-    transcript: str = Form(""),
-    auto_commit: bool = Form(True),
-    audio: UploadFile | None = File(default=None),
-    db: AsyncSession = Depends(get_db),
-    settings: Settings = Depends(get_settings),
+async def execute_voice_turn(
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    care_profile_id: str,
+    actor_user_id: str,
+    transcript: str = "",
+    audio_bytes: bytes | None = None,
+    audio_filename: str = "voice.webm",
+    auto_commit: bool = True,
 ) -> dict[str, object]:
-    """Process audio or transcript through STT -> Red-Flag Guard -> Intent -> Safe Readback."""
+    """Core omnichannel voice/text pipeline shared across Web, WhatsApp, Telegram, Call, and MCP."""
     profile: CareProfile = await assert_profile_access(
         db, actor_user_id, care_profile_id, required_permission="can_view_adherence"
     )
@@ -49,11 +49,8 @@ async def process_voice_turn(
     stt_notice: str | None = None
     final_transcript = transcript.strip()
 
-    if not final_transcript and audio is not None:
-        audio_bytes = await audio.read()
-        stt_res = await transcribe_audio_bytes(
-            audio_bytes, audio.filename or "voice.webm", settings
-        )
+    if not final_transcript and audio_bytes:
+        stt_res = await transcribe_audio_bytes(audio_bytes, audio_filename, settings)
         final_transcript = stt_res.transcript
         stt_provider = stt_res.provider
         stt_notice = stt_res.notice
@@ -411,3 +408,29 @@ async def process_voice_turn(
         "candidate_doses": [],
         "urgent_guidance": None,
     }
+
+
+@router.post("/turn")
+async def process_voice_turn(
+    care_profile_id: str = Form(...),
+    actor_user_id: str = Form(...),
+    language: str = Form("hinglish"),
+    transcript: str = Form(""),
+    auto_commit: bool = Form(True),
+    audio: UploadFile | None = File(default=None),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Process audio or transcript through STT -> Red-Flag Guard -> Intent -> Safe Readback."""
+    del language
+    audio_bytes = await audio.read() if (not transcript.strip() and audio is not None) else None
+    return await execute_voice_turn(
+        db=db,
+        settings=settings,
+        care_profile_id=care_profile_id,
+        actor_user_id=actor_user_id,
+        transcript=transcript,
+        audio_bytes=audio_bytes,
+        audio_filename=(audio.filename if audio else None) or "voice.webm",
+        auto_commit=auto_commit,
+    )
