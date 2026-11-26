@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./carerakho_dev.db"
     upload_dir: str = "./data/uploads"
     demo_auto_seed: bool = True
+    app_secret_key: str = "carerakho-open-source-local-dev-signing-key"
 
     # Optional AI provider keys (never required for boot or core safety features)
     groq_api_key: str = ""
@@ -42,6 +43,17 @@ class Settings(BaseSettings):
         else:
             mode = "local_safe_mode"
 
+        if groq_ready and gemini_ready:
+            rx_vision_label = "Groq Vision (Qwen3.8) + Gemini 3.8 Flash"
+        elif groq_ready:
+            rx_vision_label = "Groq Vision (Qwen3.8)"
+        elif gemini_ready:
+            rx_vision_label = "Gemini 3.8 Flash Vision"
+        elif ollama_ready:
+            rx_vision_label = f"Local Ollama ({self.ollama_model})"
+        else:
+            rx_vision_label = "Key Not Set — Sample Rx & Manual Verification Active"
+
         return {
             "mode": mode,
             "groq_stt_enabled": groq_ready,
@@ -50,17 +62,13 @@ class Settings(BaseSettings):
             "stt_label": (
                 "Groq Whisper (Hindi/Hinglish)"
                 if groq_ready
-                else "Local Safe Mode (Browser Speech + Sample Voice Clips)"
-            ),
-            "rx_vision_label": (
-                "Gemini Flash Vision (Synthetic Demo)"
-                if gemini_ready
                 else (
-                    f"Local Ollama ({self.ollama_model})"
+                    f"Local Ollama ({self.ollama_model}) + Browser Speech"
                     if ollama_ready
-                    else "Key Not Set — Sample Rx & Manual Verification Active"
+                    else "Local Safe Mode (Browser Speech + Sample Voice Clips)"
                 )
             ),
+            "rx_vision_label": rx_vision_label,
         }
 
 

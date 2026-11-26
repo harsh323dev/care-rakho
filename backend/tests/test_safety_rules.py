@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.core.config import Settings
 from app.core.database import normalize_async_db_url
 from app.modules.carerecovery.rules import resolve_dose_transition
 from app.modules.carerx.rules import (
@@ -106,3 +107,20 @@ def test_normalize_neon_postgres_url_for_asyncpg() -> None:
     )
     assert cleaned == "postgresql+asyncpg://user:pass@ep-cool.ap-southeast-1.aws.neon.tech/neondb"
     assert kwargs == {"ssl": True}
+
+
+def test_ai_capabilities_supports_groq_vision_and_local_ollama() -> None:
+    groq_caps = Settings(groq_api_key="gsk_test", gemini_api_key="").ai_capabilities()
+    assert groq_caps["mode"] == "cloud_enhanced"
+    assert groq_caps["groq_stt_enabled"] is True
+    assert "Groq Vision" in str(groq_caps["rx_vision_label"])
+
+    ollama_caps = Settings(
+        groq_api_key="",
+        gemini_api_key="",
+        ollama_base_url="http://localhost:11434",
+        ollama_model="qwen2.5:7b",
+    ).ai_capabilities()
+    assert ollama_caps["mode"] == "local_ollama"
+    assert ollama_caps["ollama_enabled"] is True
+    assert "Ollama" in str(ollama_caps["rx_vision_label"])

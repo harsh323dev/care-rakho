@@ -15,10 +15,13 @@ interface VoiceTabProps {
 }
 
 const QUICK_SCENARIOS = [
+  { label: '"Aaj kaunsi dawai leni hai?"', text: "Aaj kaunsi dawai leni hai?", tone: "teal" },
+  { label: '"Abhi khana khalu?"', text: "Abhi khana khalu?", tone: "teal" },
   { label: '"Haan, subah ki dawai le li"', text: "Haan, subah ki dawai le li", tone: "teal" },
   { label: '"Aaj goli lena bhool gaya"', text: "Aaj goli lena bhool gaya", tone: "amber" },
   { label: '"Shayad baad mein lungi"', text: "Shayad baad mein lungi", tone: "slate" },
   { label: '"Dawai ke baad chakkar aa rahe hain"', text: "Dawai lene ke baad chakkar aa rahe hain", tone: "red" },
+  { label: '"Acidity ho toh kya karu?"', text: "Acidity ho toh kya karu?", tone: "slate" },
   { label: '"Mujhe ye prescription samjha do"', text: "Mujhe ye prescription samjha do", tone: "teal" },
 ] as const;
 
@@ -315,6 +318,18 @@ export function VoiceTab({
             {todayData?.doses.length ?? 0} Confirmed
           </span>
         </div>
+
+        {todayData?.active_regimens.some(
+          (r) => r.remaining_units !== null && r.remaining_units <= 3
+        ) && (
+          <div className="mt-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-950">
+            Refill Reminder:{" "}
+            {todayData.active_regimens
+              .filter((r) => r.remaining_units !== null && r.remaining_units <= 3)
+              .map((r) => `${r.brand_name} (${r.remaining_units} left)`)
+              .join(", ")}
+          </div>
+        )}
 
         <div className="mt-4 space-y-3">
           {todayData?.doses.map((dose) => (

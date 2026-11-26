@@ -15,6 +15,10 @@ async function proxyRequest(
   if (contentType) {
     headers.set("content-type", contentType);
   }
+  const authorization = request.headers.get("authorization");
+  if (authorization) {
+    headers.set("authorization", authorization);
+  }
 
   const init: RequestInit = {
     method: request.method,

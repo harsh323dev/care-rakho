@@ -1,6 +1,7 @@
 "use client";
 
-import { Check, FileClock, ShieldCheck, ShieldOff, Users } from "lucide-react";
+import { useState } from "react";
+import { Check, ClipboardCopy, FileClock, ShieldCheck, ShieldOff, UserPlus, Users } from "lucide-react";
 import type {
   AppLanguage,
   CaregiverGrant,
@@ -15,6 +16,20 @@ interface FamilyTabProps {
   timeline: TimelineResponse | null;
   onSelectProfile: (profileId: string) => void;
   onAcknowledgeAlert: (alertId: string) => Promise<void>;
+  onAddMember: (payload: {
+    display_name: string;
+    age: number;
+    relationship_label: string;
+    conditions: string[];
+    allergies: string[];
+    emergency_contact: string;
+  }) => Promise<string | null>;
+  onAddAllergy: (careProfileId: string, substanceName: string) => Promise<string | null>;
+  onInviteCaregiver: (payload: {
+    care_profile_id: string;
+    caregiver_identifier: string;
+    relationship_label: string;
+  }) => Promise<string | null>;
   onUpdateConsent: (
     membershipId: string,
     patch: Partial<
@@ -37,24 +52,164 @@ export function FamilyTab({
   timeline,
   onSelectProfile,
   onAcknowledgeAlert,
+  onAddMember,
+  onAddAllergy,
+  onInviteCaregiver,
   onUpdateConsent,
 }: FamilyTabProps) {
+  const [showAddMember, setShowAddMember] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newAge, setNewAge] = useState("60");
+  const [newRel, setNewRel] = useState("Mother");
+  const [newConds, setNewConds] = useState("");
+  const [newAllergies, setNewAllergies] = useState("");
+  const [newEmergency, setNewEmergency] = useState("112");
+  const [allergyInput, setAllergyInput] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRel, setInviteRel] = useState("Family Caregiver");
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+
   const selectedMember =
     members.find((m) => m.care_profile_id === selectedProfileId) ?? members[0] ?? null;
+
+  async function handleCopySummary() {
+    if (!selectedMember) return;
+    const summaryLines = [
+      `CareRakho Doctor Visit Summary — ${selectedMember.display_name} (${selectedMember.age} yrs)`,
+      `Conditions: ${selectedMember.conditions.join(", ") || "None recorded"}`,
+      `Allergies: ${selectedMember.allergies.join(", ") || "None recorded"}`,
+      selectedMember.dose_summary
+        ? `Today's Adherence: ${selectedMember.dose_summary.confirmed}/${selectedMember.dose_summary.total} confirmed, ${selectedMember.dose_summary.missed} missed`
+        : "Adherence: Restricted",
+      `Recent Timeline Events:`,
+      ...(timeline?.events.slice(0, 5).map((ev) => `- ${ev.title}: ${ev.summary} [${ev.provenance}]`) || []),
+    ];
+    await navigator.clipboard?.writeText(summaryLines.join("\n"));
+    setCopiedSummary(true);
+    setTimeout(() => setCopiedSummary(false), 2500);
+  }
 
   return (
     <div className="space-y-6">
       {/* Multi-Patient Family Overview */}
       <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="flex items-center gap-2">
-          <Users className="h-6 w-6 text-teal-700" />
-          <h2 className="text-xl font-bold text-slate-900">
-            CareCircle — Family Health Overview
-          </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Users className="h-6 w-6 text-teal-700" />
+              <h2 className="text-xl font-bold text-slate-900">
+                CareCircle — Family Health Overview
+              </h2>
+            </div>
+            <p className="mt-1 text-sm text-slate-600">
+              Every member manages their own health and can hold consent-scoped caregiver visibility.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {selectedMember && (
+              <button
+                type="button"
+                onClick={handleCopySummary}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold text-slate-800 hover:bg-slate-100"
+              >
+                <ClipboardCopy className="h-4 w-4" />
+                {copiedSummary ? "Copied Summary!" : "Copy Doctor Summary"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowAddMember((prev) => !prev)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800"
+            >
+              <UserPlus className="h-4 w-4" /> Add Family Member
+            </button>
+          </div>
         </div>
-        <p className="mt-1 text-sm text-slate-600">
-          Every member manages their own health and can hold consent-scoped caregiver visibility.
-        </p>
+
+        {showAddMember && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!newName.trim()) return;
+              const err = await onAddMember({
+                display_name: newName.trim(),
+                age: parseInt(newAge, 10) || 60,
+                relationship_label: newRel.trim() || "Parent",
+                conditions: newConds.split(",").map((s) => s.trim()).filter(Boolean),
+                allergies: newAllergies.split(",").map((s) => s.trim()).filter(Boolean),
+                emergency_contact: newEmergency.trim() || "112",
+              });
+              if (err) {
+                setFeedback(err);
+              } else {
+                setNewName("");
+                setNewConds("");
+                setNewAllergies("");
+                setShowAddMember(false);
+                setFeedback("Added family member profile.");
+              }
+            }}
+            className="mt-4 grid gap-3 rounded-2xl border border-teal-200 bg-teal-50/40 p-4 sm:grid-cols-3"
+          >
+            <input
+              type="text"
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Name (e.g. Maa / Dadaji)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <input
+              type="number"
+              min={1}
+              max={120}
+              required
+              value={newAge}
+              onChange={(e) => setNewAge(e.target.value)}
+              placeholder="Age"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              value={newRel}
+              onChange={(e) => setNewRel(e.target.value)}
+              placeholder="Relationship (Mother, Father...)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              value={newConds}
+              onChange={(e) => setNewConds(e.target.value)}
+              placeholder="Conditions (Diabetes, BP...)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              value={newAllergies}
+              onChange={(e) => setNewAllergies(e.target.value)}
+              placeholder="Allergies (Penicillin, Sulfa...)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newEmergency}
+                onChange={(e) => setNewEmergency(e.target.value)}
+                placeholder="Emergency phone"
+                className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                className="rounded-xl bg-teal-700 px-4 py-2 text-sm font-bold text-white hover:bg-teal-800"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        )}
+
+        {feedback && <p className="mt-3 text-sm font-semibold text-teal-800">{feedback}</p>}
 
         <div className="mt-4 grid gap-4 md:grid-cols-3">
           {members.map((member) => {
@@ -164,19 +319,83 @@ export function FamilyTab({
         </section>
       )}
 
-      {/* Owner Privacy & Revocable Consent Controls */}
-      {selectedMember && selectedMember.is_owner && selectedMember.caregiver_grants.length > 0 && (
+      {/* Owner Profile Allergies, Caregiver Invite & Consent Controls */}
+      {selectedMember && selectedMember.is_owner && (
         <section className="rounded-3xl border border-teal-200 bg-white p-6 shadow-sm">
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-5 w-5 text-teal-700" />
             <h3 className="text-lg font-bold text-slate-900">
-              Privacy & Revocable Caregiver Consent
+              Allergy Guard, Caregiver Invite & Revocable Consent
             </h3>
           </div>
           <p className="mt-1 text-sm text-slate-600">
-            Revoking access takes effect immediately across all caregiver endpoints.
+            Add allergies to arm CareSafe blocking, or grant/revoke caregiver access anytime.
           </p>
 
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!allergyInput.trim()) return;
+                const err = await onAddAllergy(selectedMember.care_profile_id, allergyInput.trim());
+                setFeedback(err || `Added allergy "${allergyInput.trim()}" to CareSafe guard.`);
+                if (!err) setAllergyInput("");
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={allergyInput}
+                onChange={(e) => setAllergyInput(e.target.value)}
+                placeholder="Add allergy (e.g. Penicillin, Sulfa)"
+                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                className="rounded-xl bg-rose-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-rose-800"
+              >
+                + Allergy
+              </button>
+            </form>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!inviteEmail.trim()) return;
+                const err = await onInviteCaregiver({
+                  care_profile_id: selectedMember.care_profile_id,
+                  caregiver_identifier: inviteEmail.trim(),
+                  relationship_label: inviteRel.trim() || "Family Caregiver",
+                });
+                setFeedback(err || `Caregiver "${inviteEmail.trim()}" granted access.`);
+                if (!err) setInviteEmail("");
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="Invite caregiver email or handle"
+                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                type="text"
+                value={inviteRel}
+                onChange={(e) => setInviteRel(e.target.value)}
+                placeholder="Role"
+                className="w-28 rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                className="rounded-xl bg-teal-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-teal-800"
+              >
+                Invite
+              </button>
+            </form>
+          </div>
+
+          {selectedMember.caregiver_grants.length > 0 && (
           <div className="mt-4 space-y-4">
             {selectedMember.caregiver_grants.map((grant) => (
               <div
@@ -236,6 +455,7 @@ export function FamilyTab({
               </div>
             ))}
           </div>
+          )}
         </section>
       )}
 

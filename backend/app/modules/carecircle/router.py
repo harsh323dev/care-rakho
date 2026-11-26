@@ -1,15 +1,19 @@
 """CareCircle multi-patient Family Circle dashboard and consent management routes."""
 
+import re
 from datetime import UTC, date, datetime
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.db.models import (
+    CareCircle,
     CareCircleMembership,
     CareProfile,
     DoseEvent,
@@ -17,7 +21,10 @@ from app.db.models import (
     Prescription,
     SafetyAlert,
     User,
+    UserCredential,
 )
+from app.modules.auth.router import verify_token
+from app.modules.caresafe.rules import normalize_allergy_substance
 
 router = APIRouter(prefix="/api/v1/family", tags=["carecircle"])
 
@@ -33,17 +40,63 @@ class ConsentUpdateRequest(BaseModel):
     status: str | None = None  # active | revoked
 
 
+class CreateFamilyMemberRequest(BaseModel):
+    """Create a real dependent/family CareProfile managed by the signed-in user."""
+
+    actor_user_id: str
+    display_name: str
+    age: int
+    relationship_label: str = "Parent"
+    conditions: list[str] = []
+    allergies: list[str] = []
+    emergency_contact: str = "112"
+
+
+class InviteCaregiverRequest(BaseModel):
+    """Grant a registered user caregiver permissions on a patient-owned profile."""
+
+    actor_user_id: str
+    care_profile_id: str
+    caregiver_identifier: str  # email or slug
+    relationship_label: str = "Family Caregiver"
+    can_view_adherence: bool = True
+    can_receive_alerts: bool = True
+    can_verify_rx: bool = True
+    can_view_documents: bool = False
+
+
+class AddAllergyRequest(BaseModel):
+    """Add a patient allergy to arm CareSafe cross-reactivity guard."""
+
+    actor_user_id: str
+    substance_name: str
+
+
+DEMO_USER_SLUGS = {"ramesh", "sunita", "priya"}
+
+
 @router.get("/overview")
 async def get_family_overview(
     actor_user_id: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Return available demo users plus all CareProfiles visible to the active actor."""
+    """Return demo persona switcher or authenticated user plus visible CareProfiles."""
     users = list((await db.scalars(select(User).order_by(User.created_at))).all())
     if not users:
         return {"users": [], "active_actor": None, "members": []}
 
-    actor = next((u for u in users if u.id == actor_user_id or u.slug == actor_user_id), users[0])
+    resolved_actor_id = actor_user_id
+    if authorization and authorization.lower().startswith("bearer "):
+        claims = verify_token(authorization.split(" ", 1)[1].strip(), settings.app_secret_key)
+        if claims and claims.get("sub"):
+            resolved_actor_id = str(claims["sub"])
+
+    actor = next(
+        (u for u in users if u.id == resolved_actor_id or u.slug == resolved_actor_id),
+        users[0],
+    )
     profiles = list((await db.scalars(select(CareProfile).order_by(CareProfile.created_at))).all())
     memberships = list(
         (
@@ -138,7 +191,8 @@ async def get_family_overview(
                 (
                     await db.scalars(
                         select(CareCircleMembership).where(
-                            CareCircleMembership.care_profile_id == profile.id
+                            CareCircleMembership.care_profile_id == profile.id,
+                            CareCircleMembership.caregiver_user_id != profile.owner_user_id,
                         )
                     )
                 ).all()
@@ -193,6 +247,9 @@ async def get_family_overview(
             }
         )
 
+    visible_switcher_users = [
+        u for u in users if u.slug in DEMO_USER_SLUGS or u.id == actor.id
+    ]
     return {
         "users": [
             {
@@ -201,7 +258,7 @@ async def get_family_overview(
                 "display_name": u.display_name,
                 "preferred_language": u.preferred_language,
             }
-            for u in users
+            for u in visible_switcher_users
         ],
         "active_actor": {
             "id": actor.id,
@@ -292,3 +349,154 @@ async def acknowledge_alert(
     )
     await db.commit()
     return {"id": alert.id, "is_acknowledged": True}
+
+
+@router.post("/members", status_code=status.HTTP_201_CREATED)
+async def create_family_member(
+    payload: CreateFamilyMemberRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Create a real patient CareProfile owned by the active user."""
+    owner = await db.scalar(
+        select(User).where(
+            (User.id == payload.actor_user_id) | (User.slug == payload.actor_user_id)
+        )
+    )
+    if owner is None:
+        raise HTTPException(status_code=404, detail="Active user not found.")
+    if not payload.display_name.strip():
+        raise HTTPException(status_code=400, detail="Member name is required.")
+
+    slug_base = re.sub(r"[^a-z0-9]+", "-", payload.display_name.lower()).strip("-") or "member"
+    profile = CareProfile(
+        slug=f"{slug_base[:32]}-{str(uuid4())[:4]}",
+        owner_user_id=owner.id,
+        display_name=payload.display_name.strip(),
+        age=max(1, min(120, payload.age)),
+        relationship_label=payload.relationship_label.strip() or "Family",
+        conditions_json=[c.strip() for c in payload.conditions if c.strip()],
+        emergency_contact=payload.emergency_contact.strip() or "112",
+    )
+    db.add(profile)
+    await db.flush()
+
+    for raw_allergy in payload.allergies:
+        clean = raw_allergy.strip()
+        if not clean:
+            continue
+        db.add(
+            PatientAllergy(
+                care_profile_id=profile.id,
+                substance_name=clean,
+                normalized_salt=normalize_allergy_substance(clean),
+                severity="high",
+                provenance="patient_reported",
+            )
+        )
+
+    await record_audit_log(
+        db,
+        actor_user_id=owner.id,
+        care_profile_id=profile.id,
+        action="family_member_added",
+        resource_type="care_profile",
+        resource_id=profile.id,
+        details={"relationship_label": profile.relationship_label},
+    )
+    await db.commit()
+    return {"care_profile_id": profile.id, "display_name": profile.display_name}
+
+
+@router.post("/caregivers/invite", status_code=status.HTTP_201_CREATED)
+async def invite_caregiver(
+    payload: InviteCaregiverRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Grant another registered user consent-scoped CareCircle access to an owned profile."""
+    profile = await db.get(CareProfile, payload.care_profile_id)
+    if profile is None or profile.owner_user_id != payload.actor_user_id:
+        raise HTTPException(status_code=403, detail="Only the profile owner can grant caregiver access.")
+
+    ident = payload.caregiver_identifier.strip().lower()
+    caregiver = await db.scalar(select(User).where(User.slug == ident))
+    if caregiver is None:
+        cred = await db.scalar(select(UserCredential).where(UserCredential.email == ident))
+        if cred is not None:
+            caregiver = await db.get(User, cred.user_id)
+    if caregiver is None:
+        raise HTTPException(status_code=404, detail="No registered user found with that email or handle.")
+    if caregiver.id == profile.owner_user_id:
+        raise HTTPException(status_code=400, detail="Owner already has full access to their own profile.")
+
+    existing = await db.scalar(
+        select(CareCircleMembership).where(
+            CareCircleMembership.care_profile_id == profile.id,
+            CareCircleMembership.caregiver_user_id == caregiver.id,
+        )
+    )
+    if existing is not None:
+        existing.status = "active"
+        existing.relationship_label = payload.relationship_label.strip() or existing.relationship_label
+        existing.can_view_adherence = payload.can_view_adherence
+        existing.can_receive_alerts = payload.can_receive_alerts
+        existing.can_verify_rx = payload.can_verify_rx
+        existing.can_view_documents = payload.can_view_documents
+        existing.revoked_at = None
+        membership = existing
+    else:
+        circle = await db.scalar(select(CareCircle).order_by(CareCircle.created_at))
+        if circle is None:
+            circle = CareCircle(name="Family CareCircle")
+            db.add(circle)
+            await db.flush()
+        membership = CareCircleMembership(
+            circle_id=circle.id,
+            care_profile_id=profile.id,
+            caregiver_user_id=caregiver.id,
+            relationship_label=payload.relationship_label.strip() or "Caregiver",
+            can_view_adherence=payload.can_view_adherence,
+            can_receive_alerts=payload.can_receive_alerts,
+            can_verify_rx=payload.can_verify_rx,
+            can_view_documents=payload.can_view_documents,
+            status="active",
+        )
+        db.add(membership)
+        await db.flush()
+
+    await record_audit_log(
+        db,
+        actor_user_id=payload.actor_user_id,
+        care_profile_id=profile.id,
+        action="caregiver_invited",
+        resource_type="care_circle_membership",
+        resource_id=membership.id,
+        details={"caregiver_user_id": caregiver.id},
+    )
+    await db.commit()
+    return {"membership_id": membership.id, "caregiver_name": caregiver.display_name, "status": "active"}
+
+
+@router.post("/profiles/{care_profile_id}/allergies", status_code=status.HTTP_201_CREATED)
+async def add_patient_allergy(
+    care_profile_id: str,
+    payload: AddAllergyRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Record a new allergy on an owned profile for CareSafe checks."""
+    profile = await db.get(CareProfile, care_profile_id)
+    if profile is None or profile.owner_user_id != payload.actor_user_id:
+        raise HTTPException(status_code=403, detail="Only the profile owner can add allergies.")
+    clean = payload.substance_name.strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Allergy substance name is required.")
+
+    allergy = PatientAllergy(
+        care_profile_id=care_profile_id,
+        substance_name=clean,
+        normalized_salt=normalize_allergy_substance(clean),
+        severity="high",
+        provenance="patient_reported",
+    )
+    db.add(allergy)
+    await db.commit()
+    return {"id": allergy.id, "substance_name": allergy.substance_name, "normalized_salt": allergy.normalized_salt}

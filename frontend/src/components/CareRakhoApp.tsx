@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertOctagon, HeartPulse, Mic, Pill, PhoneCall, Users } from "lucide-react";
+import { AlertOctagon, HeartPulse, LogIn, LogOut, Mic, Pill, PhoneCall, Users } from "lucide-react";
+import { AuthModal } from "@/components/AuthModal";
 import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
 import { VoiceTab } from "@/components/VoiceTab";
@@ -31,14 +32,28 @@ export function CareRakhoApp() {
   const [lastVoiceReply, setLastVoiceReply] = useState<VoiceTurnResponse | null>(null);
   const [urgentModal, setUrgentModal] = useState<VoiceTurnResponse["urgent_guidance"]>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  useEffect(() => {
+    const saved = typeof window !== "undefined" ? window.localStorage.getItem("carerakho_token") : null;
+    if (saved) {
+      setAuthToken(saved);
+    }
+  }, []);
 
   const loadAll = useCallback(
-    async (actorOverride?: string, profileOverride?: string) => {
+    async (actorOverride?: string, profileOverride?: string, tokenOverride?: string | null) => {
       const actorParam = actorOverride ?? actorSlugOrId;
+      const effectiveToken = tokenOverride !== undefined ? tokenOverride : authToken;
+      const familyHeaders: HeadersInit = effectiveToken
+        ? { Authorization: `Bearer ${effectiveToken}` }
+        : {};
       const [statusRes, familyRes] = await Promise.all([
         fetch("/api/v1/system/status", { cache: "no-store" }),
         fetch(`/api/v1/family/overview?actor_user_id=${encodeURIComponent(actorParam)}`, {
           cache: "no-store",
+          headers: familyHeaders,
         }),
       ]);
 
@@ -91,7 +106,7 @@ export function CareRakhoApp() {
       }
       if (tlRes.ok) setTimeline(await tlRes.json());
     },
-    [actorSlugOrId]
+    [actorSlugOrId, authToken]
   );
 
   useEffect(() => {
@@ -186,6 +201,110 @@ export function CareRakhoApp() {
       body: JSON.stringify({ actor_user_id: activeActorId, scenario }),
     });
     await loadAll(actorSlugOrId, selectedProfileId);
+  }
+
+  async function handleCreateManualRx(payload: {
+    doctor_name: string;
+    brand_name: string;
+    strength: string;
+    course_type: "fixed_duration" | "ongoing" | "as_needed_sos";
+    schedule_slots: string[];
+    timing_instruction: string;
+    duration_days: number | null;
+  }): Promise<string | null> {
+    if (!activeActorId || !selectedProfileId) return "No active profile.";
+    const res = await fetch(`/api/v1/profiles/${selectedProfileId}/prescriptions/manual`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor_user_id: activeActorId,
+        doctor_name: payload.doctor_name,
+        regimens: [payload],
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return err.detail || "Could not create manual prescription.";
+    }
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return null;
+  }
+
+  async function handleAddMember(payload: {
+    display_name: string;
+    age: number;
+    relationship_label: string;
+    conditions: string[];
+    allergies: string[];
+    emergency_contact: string;
+  }): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch("/api/v1/family/members", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor_user_id: activeActorId, ...payload }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return data.detail || "Could not add family member.";
+    await loadAll(actorSlugOrId, data.care_profile_id);
+    return null;
+  }
+
+  async function handleAddAllergy(careProfileId: string, substanceName: string): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch(`/api/v1/family/profiles/${careProfileId}/allergies`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor_user_id: activeActorId, substance_name: substanceName }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return err.detail || "Could not add allergy.";
+    }
+    await loadAll(actorSlugOrId, careProfileId);
+    return null;
+  }
+
+  async function handleInviteCaregiver(payload: {
+    care_profile_id: string;
+    caregiver_identifier: string;
+    relationship_label: string;
+  }): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch("/api/v1/family/caregivers/invite", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor_user_id: activeActorId, ...payload }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return err.detail || "Could not invite caregiver.";
+    }
+    await loadAll(actorSlugOrId, payload.care_profile_id);
+    return null;
+  }
+
+  async function handleAuthenticated(
+    token: string,
+    user: { id: string; slug: string; display_name: string }
+  ) {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("carerakho_token", token);
+    }
+    setAuthToken(token);
+    setActorSlugOrId(user.slug);
+    setLastVoiceReply(null);
+    await loadAll(user.slug, undefined, token);
+  }
+
+  async function handleSignOutToDemo() {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem("carerakho_token");
+    }
+    setAuthToken(null);
+    setActorSlugOrId("ramesh");
+    setLastVoiceReply(null);
+    await loadAll("ramesh", undefined, null);
   }
 
   async function handleVerifyPrescription(
@@ -293,19 +412,43 @@ export function CareRakhoApp() {
               ))}
             </div>
 
-            {/* Demo Persona Switcher */}
-            <select
-              aria-label="Active User Persona"
-              value={actorSlugOrId}
-              onChange={(e) => handleActorSwitch(e.target.value)}
-              className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-800"
-            >
-              {familyOverview?.users.map((u) => (
-                <option key={u.id} value={u.slug}>
-                  Viewing as: {u.display_name}
-                </option>
-              ))}
-            </select>
+            {/* Demo Persona Switcher or Auth Controls */}
+            {!authToken ? (
+              <>
+                <select
+                  aria-label="Active User Persona"
+                  value={actorSlugOrId}
+                  onChange={(e) => handleActorSwitch(e.target.value)}
+                  className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-800"
+                >
+                  {familyOverview?.users.map((u) => (
+                    <option key={u.id} value={u.slug}>
+                      Demo: {u.display_name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 text-sm font-bold text-white hover:bg-slate-800"
+                >
+                  <LogIn className="h-4 w-4" /> Sign Up / Login
+                </button>
+              </>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="rounded-xl bg-teal-50 px-3 py-2 text-xs font-bold text-teal-900">
+                  Signed in: {familyOverview?.active_actor?.display_name || actorSlugOrId}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSignOutToDemo}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  <LogOut className="h-4 w-4" /> Demo Mode
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -381,6 +524,7 @@ export function CareRakhoApp() {
             canVerifyRx={Boolean(activeMember?.permissions.can_verify_rx)}
             onUploadFile={handleUploadFile}
             onLoadSample={handleLoadSample}
+            onCreateManualRx={handleCreateManualRx}
             onVerifyPrescription={handleVerifyPrescription}
           />
         )}
@@ -393,10 +537,20 @@ export function CareRakhoApp() {
             timeline={timeline}
             onSelectProfile={handleProfileSelect}
             onAcknowledgeAlert={handleAcknowledgeAlert}
+            onAddMember={handleAddMember}
+            onAddAllergy={handleAddAllergy}
+            onInviteCaregiver={handleInviteCaregiver}
             onUpdateConsent={handleUpdateConsent}
           />
         )}
       </main>
+
+      <AuthModal
+        open={authModalOpen}
+        defaultLanguage={language}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={handleAuthenticated}
+      />
 
       {/* CareSafe Urgent Symptom Escalation Modal */}
       {urgentModal && (

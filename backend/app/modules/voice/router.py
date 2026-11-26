@@ -13,13 +13,18 @@ from app.db.models import (
     CareProfile,
     DoseEvent,
     MedicationRegimen,
+    PatientAllergy,
     SafetyAlert,
     SymptomLog,
 )
 from app.modules.carecircle.permissions import assert_profile_access
 from app.modules.carerecovery.rules import resolve_dose_transition
 from app.modules.caresafe.rules import evaluate_symptom_red_flags
-from app.modules.voice.adapters import parse_voice_intent, transcribe_audio_bytes
+from app.modules.voice.adapters import (
+    answer_patient_query,
+    parse_voice_intent,
+    transcribe_audio_bytes,
+)
 
 router = APIRouter(prefix="/api/v1/voice", tags=["voice"])
 
@@ -304,7 +309,71 @@ async def process_voice_turn(
             "urgent_guidance": None,
         }
 
-    # 5. Non-urgent symptom or fallback prompt
+    # 5. Patient-aware Q&A ("Aaj kaunsi dawai leni hai?", "Abhi khana khalu?", allergies) & General Health Q&A
+    if parsed.intent in {"ask_schedule", "ask_meal_timing", "ask_profile_health", "general_health"}:
+        allergies = list(
+            (
+                await db.scalars(
+                    select(PatientAllergy).where(PatientAllergy.care_profile_id == care_profile_id)
+                )
+            ).all()
+        )
+        patient_context = {
+            "display_name": profile.display_name,
+            "age": profile.age,
+            "conditions": profile.conditions_json,
+            "allergies": [a.substance_name for a in allergies],
+            "emergency_contact": profile.emergency_contact,
+            "pending_doses": [
+                {
+                    "brand_name": reg_map[d.regimen_id].brand_name if d.regimen_id in reg_map else "Medicine",
+                    "slot_label": d.slot_label,
+                    "scheduled_time_label": d.scheduled_time_label,
+                    "timing_instruction": reg_map[d.regimen_id].timing_instruction if d.regimen_id in reg_map else "After food",
+                    "purpose_en": reg_map[d.regimen_id].purpose_en if d.regimen_id in reg_map else "",
+                }
+                for d in today_doses
+                if d.status in {"scheduled", "unconfirmed_intake"}
+            ],
+            "confirmed_doses": [
+                {
+                    "brand_name": reg_map[d.regimen_id].brand_name if d.regimen_id in reg_map else "Medicine",
+                    "slot_label": d.slot_label,
+                }
+                for d in today_doses
+                if d.status == "confirmed_intake"
+            ],
+            "active_regimens": [
+                {
+                    "brand_name": r.brand_name,
+                    "salts": r.normalized_salts_json,
+                    "strength": r.strength,
+                    "purpose_en": r.purpose_en,
+                    "timing_instruction": r.timing_instruction,
+                    "remaining_units": r.remaining_units,
+                    "course_type": r.course_type,
+                }
+                for r in regimens
+            ],
+        }
+        reply_en, reply_hi, qa_provider = await answer_patient_query(
+            final_transcript, parsed.intent, patient_context, settings
+        )
+        return {
+            "transcript": final_transcript,
+            "stt_provider": stt_provider,
+            "nlu_provider": qa_provider,
+            "intent": parsed.intent,
+            "needs_confirmation": False,
+            "is_urgent": False,
+            "reply_en": reply_en,
+            "reply_hi": reply_hi,
+            "notice": stt_notice,
+            "candidate_doses": [],
+            "urgent_guidance": None,
+        }
+
+    # 6. Non-urgent symptom or fallback prompt
     if parsed.intent == "report_symptom":
         symptom = SymptomLog(
             care_profile_id=care_profile_id,

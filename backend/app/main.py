@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, init_db
 from app.db.seed import seed_demo_data
+from app.modules.auth.router import router as auth_router
 from app.modules.carecircle.router import router as carecircle_router
 from app.modules.carememory.router import router as carememory_router
 from app.modules.carerecovery.router import router as carerecovery_router
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    application.include_router(auth_router)
     application.include_router(carecircle_router)
     application.include_router(carerecovery_router)
     application.include_router(carerx_router)

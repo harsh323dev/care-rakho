@@ -48,6 +48,21 @@ class User(Base):
     owned_profiles: Mapped[list["CareProfile"]] = relationship(back_populates="owner_user")
 
 
+class UserCredential(Base):
+    """Open-source local credentials for real user accounts (optional alongside instant demo mode)."""
+
+    __tablename__ = "user_credentials"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    email: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(128))
+    salt: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class CareProfile(Base):
     """Individual patient health profile (every user has their own; family members can view via consent)."""
 

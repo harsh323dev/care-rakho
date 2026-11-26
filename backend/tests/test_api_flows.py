@@ -174,3 +174,159 @@ async def test_voice_turns_confirm_ambiguous_and_red_flag_escalation(
     assert urgent.status_code == 200
     assert urgent.json()["is_urgent"] is True
     assert urgent.json()["urgent_guidance"] is not None
+
+
+@pytest.mark.asyncio
+async def test_patient_aware_voice_qa_and_general_health(
+    api_client: AsyncClient,
+) -> None:
+    ramesh_family = await api_client.get(
+        "/api/v1/family/overview", params={"actor_user_id": "ramesh"}
+    )
+    ramesh_id = ramesh_family.json()["active_actor"]["id"]
+    ramesh_profile_id = next(
+        m["care_profile_id"] for m in ramesh_family.json()["members"] if m["slug"] == "ramesh"
+    )
+
+    schedule_qa = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "Aaj kaunsi dawai leni hai?",
+        },
+    )
+    assert schedule_qa.status_code == 200
+    assert schedule_qa.json()["intent"] == "ask_schedule"
+    assert "Amlong 5" in schedule_qa.json()["reply_en"] and "Glycomet 500" in schedule_qa.json()["reply_en"]
+
+    meal_qa = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "Abhi khana khalu?",
+        },
+    )
+    assert meal_qa.status_code == 200
+    assert meal_qa.json()["intent"] == "ask_meal_timing"
+    assert "food" in meal_qa.json()["reply_en"].lower()
+
+    general_qa = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "Acidity ho toh kya karu?",
+        },
+    )
+    assert general_qa.status_code == 200
+    assert general_qa.json()["intent"] == "general_health"
+    assert "acidity" in general_qa.json()["reply_en"].lower()
+
+
+@pytest.mark.asyncio
+async def test_open_source_auth_onboarding_and_manual_rx_flow(
+    api_client: AsyncClient,
+) -> None:
+    reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Harsh Real User",
+            "email": "harsh.real@example.com",
+            "password": "my-secret-pin",
+            "age": 28,
+            "conditions": ["Mild Acidity"],
+            "allergies": ["Penicillin"],
+            "emergency_contact": "+91-9800000000",
+        },
+    )
+    assert reg.status_code == 201
+    reg_data = reg.json()
+    token = reg_data["token"]
+    user_id = reg_data["user"]["id"]
+    profile_id = reg_data["care_profile_id"]
+
+    me = await api_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.json()["user"]["id"] == user_id
+
+    login = await api_client.post(
+        "/api/v1/auth/login",
+        json={"email": "harsh.real@example.com", "password": "my-secret-pin"},
+    )
+    assert login.status_code == 200
+
+    # Authenticated overview isolates real user from Sharma demo profiles
+    overview = await api_client.get(
+        "/api/v1/family/overview", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert overview.status_code == 200
+    assert [m["display_name"] for m in overview.json()["members"]] == ["Harsh Real User"]
+
+    # Add a dependent family member and manual medicine
+    dep = await api_client.post(
+        "/api/v1/family/members",
+        json={
+            "actor_user_id": user_id,
+            "display_name": "Maa",
+            "age": 58,
+            "relationship_label": "Mother",
+            "conditions": ["Thyroid"],
+        },
+    )
+    assert dep.status_code == 201
+
+    manual = await api_client.post(
+        f"/api/v1/profiles/{profile_id}/prescriptions/manual",
+        json={
+            "actor_user_id": user_id,
+            "doctor_name": "Dr. Verma",
+            "regimens": [
+                {
+                    "brand_name": "Pan-D",
+                    "strength": "40 mg",
+                    "course_type": "fixed_duration",
+                    "schedule_slots": ["morning"],
+                    "timing_instruction": "Before food",
+                    "duration_days": 5,
+                }
+            ],
+        },
+    )
+    assert manual.status_code == 200
+    rx_id = manual.json()["prescription_id"]
+
+    verify = await api_client.post(
+        f"/api/v1/prescriptions/{rx_id}/verify",
+        json={
+            "actor_user_id": user_id,
+            "regimens": [
+                {
+                    "brand_name": "Pan-D",
+                    "strength": "40 mg",
+                    "course_type": "fixed_duration",
+                    "schedule_slots": ["morning"],
+                    "timing_instruction": "Before food",
+                    "duration_days": 5,
+                    "include": True,
+                    "confirmed_accurate": True,
+                }
+            ],
+        },
+    )
+    assert verify.status_code == 200
+
+    # Patient-aware meal timing voice check should tell Harsh to take Pan-D BEFORE food!
+    meal_qa = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": profile_id,
+            "actor_user_id": user_id,
+            "transcript": "Abhi khana khalu?",
+        },
+    )
+    assert meal_qa.status_code == 200
+    assert meal_qa.json()["intent"] == "ask_meal_timing"
+    assert "Pan-D" in meal_qa.json()["reply_en"]
+    assert "before food" in meal_qa.json()["reply_en"].lower()

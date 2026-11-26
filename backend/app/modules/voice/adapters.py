@@ -83,7 +83,72 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             provider="local_deterministic",
         )
 
-    if any(k in lowered for k in ("samjha", "explain", "prescription", "parchi", "kis liye", "kya hai", "sasti", "generic")):
+    # Patient-aware & general health questions MUST be matched before intake confirmation
+    if any(
+        k in lowered
+        for k in (
+            "khana",
+            "khalu",
+            "kha lu",
+            "kha sakta",
+            "kha sakti",
+            "khali pet",
+            "empty stomach",
+            "before food",
+            "after food",
+            "bhojan",
+        )
+    ):
+        return ParsedVoiceIntent(
+            intent="ask_meal_timing",
+            confidence=0.92,
+            slot_hint=slot_hint,
+            medicine_hint=None,
+            is_red_flag=False,
+            red_flag_reasons=[],
+            provider="local_deterministic",
+        )
+
+    if any(
+        k in lowered
+        for k in (
+            "kaunsi dawai",
+            "kaun si dawai",
+            "kaunsi goli",
+            "leni hai",
+            "lenaa hai",
+            "aaj ki dawai",
+            "which medicine",
+            "what medicine",
+            "today's dose",
+            "next dose",
+            "bachi hai",
+            "refill",
+            "khatam",
+        )
+    ):
+        return ParsedVoiceIntent(
+            intent="ask_schedule",
+            confidence=0.92,
+            slot_hint=slot_hint,
+            medicine_hint=None,
+            is_red_flag=False,
+            red_flag_reasons=[],
+            provider="local_deterministic",
+        )
+
+    if any(k in lowered for k in ("allergy", "allergies", "bimari", "condition", "avoid", "nahi leni")):
+        return ParsedVoiceIntent(
+            intent="ask_profile_health",
+            confidence=0.90,
+            slot_hint=slot_hint,
+            medicine_hint=None,
+            is_red_flag=False,
+            red_flag_reasons=[],
+            provider="local_deterministic",
+        )
+
+    if any(k in lowered for k in ("samjha", "explain", "prescription", "parchi", "kis liye", "sasti", "generic")):
         return ParsedVoiceIntent(
             intent="explain_rx",
             confidence=0.90,
@@ -94,10 +159,24 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             provider="local_deterministic",
         )
 
-    if any(k in lowered for k in ("haan", "le li", "kha li", "taken", "took", "done", "done with")):
+    if any(k in lowered for k in ("haan", "le li", "kha li", "taken", "took", "done with")):
         return ParsedVoiceIntent(
             intent="confirm_intake",
             confidence=0.92,
+            slot_hint=slot_hint,
+            medicine_hint=None,
+            is_red_flag=False,
+            red_flag_reasons=[],
+            provider="local_deterministic",
+        )
+
+    if any(
+        k in lowered
+        for k in ("kya karu", "kya khau", "chai", "coffee", "paani", "sugar", "bp", "gas", "kaise", "can i", "should i", "?")
+    ):
+        return ParsedVoiceIntent(
+            intent="general_health",
+            confidence=0.78,
             slot_hint=slot_hint,
             medicine_hint=None,
             is_red_flag=False,
@@ -117,8 +196,8 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
         )
 
     return ParsedVoiceIntent(
-        intent="unknown",
-        confidence=0.40,
+        intent="general_health" if len(lowered.split()) >= 3 else "unknown",
+        confidence=0.45,
         slot_hint=slot_hint,
         medicine_hint=None,
         is_red_flag=False,
@@ -183,7 +262,8 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
         return deterministic
 
     api_key = settings.groq_api_key.strip()
-    if not api_key:
+    ollama_url = settings.ollama_base_url.strip().rstrip("/")
+    if not api_key and not ollama_url:
         return deterministic
 
     prompt = (
@@ -194,18 +274,34 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
     )
     try:
         async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": "llama-3.1-8b-instant",
-                    "temperature": 0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-            )
-            resp.raise_for_status()
-            raw = resp.json()["choices"][0]["message"]["content"]
+            if api_key:
+                resp = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": "llama-3.1-8b-instant",
+                        "temperature": 0,
+                        "response_format": {"type": "json_object"},
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+                resp.raise_for_status()
+                raw = resp.json()["choices"][0]["message"]["content"]
+                provider_label = "groq_llama_3_1_8b"
+            else:
+                resp = await client.post(
+                    f"{ollama_url}/api/chat",
+                    json={
+                        "model": settings.ollama_model,
+                        "stream": False,
+                        "format": "json",
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+                resp.raise_for_status()
+                raw = resp.json()["message"]["content"]
+                provider_label = "ollama_local_nlu"
+
             match = re.search(r"\{.*\}", raw, re.DOTALL)
             parsed = json.loads(match.group(0) if match else raw)
             intent = str(parsed.get("intent", deterministic.intent))
@@ -215,6 +311,10 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
                 "ambiguous_intake",
                 "report_symptom",
                 "explain_rx",
+                "ask_schedule",
+                "ask_meal_timing",
+                "ask_profile_health",
+                "general_health",
                 "unknown",
             }:
                 intent = deterministic.intent
@@ -225,7 +325,203 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
                 medicine_hint=None,
                 is_red_flag=False,
                 red_flag_reasons=[],
-                provider="groq_llama_3_1_8b",
+                provider=provider_label,
             )
     except Exception:
         return deterministic
+
+
+def build_deterministic_qa_reply(
+    transcript: str,
+    intent: str,
+    patient_context: dict[str, object],
+) -> tuple[str, str]:
+    """Build grounded bilingual answer from patient's live profile, schedule, and allergies."""
+    name = str(patient_context.get("display_name") or "Patient")
+    pending = list(patient_context.get("pending_doses") or [])
+    confirmed = list(patient_context.get("confirmed_doses") or [])
+    allergies = list(patient_context.get("allergies") or [])
+    conditions = list(patient_context.get("conditions") or [])
+    regimens = list(patient_context.get("active_regimens") or [])
+    lowered = transcript.lower()
+
+    if intent == "ask_meal_timing":
+        before_food = [
+            d
+            for d in pending
+            if any(k in str(d.get("timing_instruction", "")).lower() for k in ("before", "empty", "khali"))
+        ]
+        after_food = [
+            d
+            for d in pending
+            if d not in before_food
+        ]
+        if before_food:
+            names = ", ".join(f"{d['brand_name']} ({d['slot_label']})" for d in before_food)
+            after_note_en = (
+                f" Then take {', '.join(str(d['brand_name']) for d in after_food)} after eating."
+                if after_food
+                else ""
+            )
+            after_note_hi = (
+                f" Khane ke baad {', '.join(str(d['brand_name']) for d in after_food)} leni hai."
+                if after_food
+                else ""
+            )
+            return (
+                f"{name}, wait before eating: take {names} on an empty stomach / before food first, then eat after 20–30 minutes.{after_note_en}",
+                f"{name} ji, khana khane se pehle {names} (khali pet / before food) le lein, phir 20–30 minute baad khana khayein.{after_note_hi}",
+            )
+        if after_food:
+            names = ", ".join(f"{d['brand_name']} ({d['timing_instruction']})" for d in after_food)
+            return (
+                f"Yes {name}, you can eat now! Your pending medicines ({names}) are scheduled after food.",
+                f"Haan {name} ji, abhi khana kha sakte hain! Aapki bachi dawaiyan ({names}) khane ke baad leni hain.",
+            )
+        return (
+            f"Yes {name}, you have no pending pre-meal doses right now—go ahead and have your meal.",
+            f"Haan {name} ji, abhi khane se pehle wali koi dawai baaki nahi hai—aap aaram se khana kha sakte hain.",
+        )
+
+    if intent == "ask_schedule":
+        if not pending and not confirmed and not regimens:
+            return (
+                f"{name}, you have no active medicines scheduled today. Add or verify a prescription in the Meds tab.",
+                f"{name} ji, aaj ke liye koi active dawai schedule nahi hai. Meds tab mein prescription add ya verify karein.",
+            )
+        pending_text_en = (
+            "; ".join(
+                f"{d['brand_name']} ({d['slot_label']} {d['scheduled_time_label']}, {d['timing_instruction']})"
+                for d in pending
+            )
+            if pending
+            else "None left today"
+        )
+        pending_text_hi = (
+            "; ".join(
+                f"{d['brand_name']} ({d['slot_label']} {d['scheduled_time_label']}, {d['timing_instruction']})"
+                for d in pending
+            )
+            if pending
+            else "Aaj ki sabhi dawaiyan ho chuki hain"
+        )
+        done_note = f" Already taken: {', '.join(str(d['brand_name']) for d in confirmed)}." if confirmed else ""
+        low_stock = [
+            f"{r['brand_name']} ({r['remaining_units']} left)"
+            for r in regimens
+            if isinstance(r.get("remaining_units"), int) and int(r["remaining_units"]) <= 3
+        ]
+        refill_en = f" Low stock refill needed: {', '.join(low_stock)}." if low_stock else ""
+        refill_hi = f" Refill dhyan rakhein: {', '.join(low_stock)}." if low_stock else ""
+        return (
+            f"{name}'s medicines due today: {pending_text_en}.{done_note}{refill_en}",
+            f"{name} ji, aaj leni wali dawaiyan: {pending_text_hi}.{done_note}{refill_hi}",
+        )
+
+    if intent == "ask_profile_health":
+        cond_str = ", ".join(str(c) for c in conditions) if conditions else "None recorded"
+        allergy_str = ", ".join(str(a) for a in allergies) if allergies else "None recorded"
+        ec = str(patient_context.get("emergency_contact") or "112")
+        return (
+            f"{name}'s profile — Conditions: {cond_str}. Allergies (avoid strictly): {allergy_str}. Emergency contact: {ec}.",
+            f"{name} ji ki profile — Bimariyan: {cond_str}. Allergies (bilkul na lein): {allergy_str}. Emergency contact: {ec}.",
+        )
+
+    # General health / medicine wellness Q&A grounded in patient conditions
+    if any(k in lowered for k in ("chai", "coffee", "tea", "milk", "doodh")):
+        has_thyroid = any("thyro" in str(r.get("brand_name", "")).lower() for r in regimens)
+        if has_thyroid:
+            return (
+                "Keep at least 45–60 minutes between Thyronorm and tea/coffee/milk so absorption stays effective.",
+                "Thyronorm lene ke kam se kam 45–60 minute baad hi chai, coffee ya doodh piyein taaki dawai poora asar kare.",
+            )
+        return (
+            "Take tablets with plain water rather than tea or coffee, and wait 20–30 minutes before chai if advised after/before food.",
+            "Goli hamesha saade paani ke saath lein, chai ya coffee ke saath nahi.",
+        )
+
+    if any(k in lowered for k in ("acidity", "gas", "heartburn", "jalan")):
+        return (
+            "For mild acidity, drink lukewarm water, avoid lying down for 30 minutes after meals, and check if your doctor prescribed an antacid/PPI before food.",
+            "Halki acidity ke liye gunguna paani piyein, khane ke turant baad na letein. Agar jalan zyada ho toh doctor se poochein.",
+        )
+
+    if any(k in lowered for k in ("sugar", "diabetes", "bp", "blood pressure")):
+        cond_str = ", ".join(str(c) for c in conditions) or "chronic care"
+        return (
+            f"Based on your profile ({cond_str}), take scheduled doses on time with regular meals and hydration. Never adjust doses without consulting your doctor.",
+            f"Aapki profile ({cond_str}) ke hisaab se samay par dawai aur regular khana lein. Doctor ki salah ke bina dose na badlein.",
+        )
+
+    med_list = ", ".join(str(r["brand_name"]) for r in regimens[:4]) if regimens else "none verified yet"
+    return (
+        f"I can help with your schedule ({med_list}), meal timing, allergies, or general wellness questions. For diagnosis or dose changes, always consult your doctor.",
+        f"Main aapki aaj ki dawai ({med_list}), khane ka samay, allergy, aur health sawalon mein madad kar sakta hoon. Dose badalne ke liye doctor se zaroor poochein.",
+    )
+
+
+async def answer_patient_query(
+    transcript: str,
+    intent: str,
+    patient_context: dict[str, object],
+    settings: Settings,
+) -> tuple[str, str, str]:
+    """Answer patient-aware or general health questions via Groq/Ollama with deterministic fallback."""
+    fallback_en, fallback_hi = build_deterministic_qa_reply(transcript, intent, patient_context)
+    api_key = settings.groq_api_key.strip()
+    ollama_url = settings.ollama_base_url.strip().rstrip("/")
+    if not api_key and not ollama_url:
+        return fallback_en, fallback_hi, "local_patient_context"
+
+    system_prompt = (
+        "You are CareRakho, a warm, safety-first Indian family health assistant. "
+        "Answer the patient's question using ONLY the verified Patient Context below for their personal medicines, doses, food timing, conditions, and allergies. "
+        "For general wellness questions (diet, timing with tea/meals, mild symptoms), give concise, practical, safe guidance and remind them to consult a doctor for persistent symptoms or dose changes. "
+        "Never invent medicines not listed in Patient Context, and never tell a patient to skip or double a prescribed dose. "
+        'Respond strictly in JSON with two string keys: "reply_en" (clear English, max 2 sentences) and "reply_hi" (natural Hindi/Hinglish, max 2 sentences).'
+    )
+    user_prompt = f"Patient Context: {json.dumps(patient_context)}\nPatient Question: {json.dumps(transcript)}"
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            if api_key:
+                resp = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": "llama-3.1-8b-instant",
+                        "temperature": 0.2,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                resp.raise_for_status()
+                raw = resp.json()["choices"][0]["message"]["content"]
+                provider = "groq_patient_qa"
+            else:
+                resp = await client.post(
+                    f"{ollama_url}/api/chat",
+                    json={
+                        "model": settings.ollama_model,
+                        "stream": False,
+                        "format": "json",
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                resp.raise_for_status()
+                raw = resp.json()["message"]["content"]
+                provider = "ollama_patient_qa"
+
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            parsed = json.loads(match.group(0) if match else raw)
+            reply_en = str(parsed.get("reply_en") or "").strip() or fallback_en
+            reply_hi = str(parsed.get("reply_hi") or "").strip() or fallback_hi
+            return reply_en, reply_hi, provider
+    except Exception:
+        return fallback_en, fallback_hi, "local_patient_context"

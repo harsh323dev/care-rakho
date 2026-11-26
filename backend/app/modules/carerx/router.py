@@ -76,6 +76,27 @@ class SamplePrescriptionRequest(BaseModel):
     scenario: str = "allergy_conflict"  # allergy_conflict | duplicate_paracetamol
 
 
+class ManualRegimenInput(BaseModel):
+    """Single medicine entered manually by a patient or caregiver."""
+
+    brand_name: str
+    strength: str = ""
+    course_type: str = "fixed_duration"
+    schedule_slots: list[str] = ["morning"]
+    timing_instruction: str = "After food"
+    duration_days: int | None = 5
+
+
+class ManualPrescriptionRequest(BaseModel):
+    """Create a pending prescription directly from user-entered medicines."""
+
+    actor_user_id: str
+    doctor_name: str = "Self / Family Doctor"
+    clinic_name: str = "Manual Entry"
+    clinic_phone: str = ""
+    regimens: list[ManualRegimenInput]
+
+
 @router.get("/profiles/{care_profile_id}/prescriptions")
 async def list_prescriptions(
     care_profile_id: str,
@@ -437,6 +458,63 @@ async def load_sample_prescription(
             drafts=drafts,
         )
 
+    return {"prescription_id": rx.id, "reference_code": rx.reference_code}
+
+
+@router.post("/profiles/{care_profile_id}/prescriptions/manual")
+async def create_manual_prescription(
+    care_profile_id: str,
+    payload: ManualPrescriptionRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Create a real pending prescription from manual form input before verification."""
+    await assert_profile_access(
+        db, payload.actor_user_id, care_profile_id, required_permission="can_verify_rx"
+    )
+    if not payload.regimens:
+        raise HTTPException(status_code=400, detail="Add at least one medicine.")
+
+    drafts: list[ExtractedRegimenDraft] = []
+    for item in payload.regimens:
+        clean_brand = item.brand_name.strip()
+        if not clean_brand:
+            continue
+        hit = normalize_medicine(clean_brand)
+        salts = list(hit.salts) if hit else [clean_brand.lower()]
+        course_type = item.course_type if item.course_type in {"fixed_duration", "ongoing", "as_needed_sos"} else "fixed_duration"
+        slots = item.schedule_slots or (["sos"] if course_type == "as_needed_sos" else ["morning"])
+        drafts.append(
+            ExtractedRegimenDraft(
+                brand_name=hit.canonical_brand if hit else clean_brand,
+                salts=salts,
+                strength=item.strength.strip(),
+                purpose_en=hit.purpose_en if hit else "Prescribed medication (verify purpose with pharmacist).",
+                purpose_hi=hit.purpose_hi if hit else "Doctor dwara di gayi dawai (pharmacist se verify karein).",
+                course_type=course_type,
+                schedule_slots=slots,
+                timing_instruction=item.timing_instruction.strip() or "After food",
+                duration_days=item.duration_days if course_type == "fixed_duration" else None,
+                confidence_status="high",
+                uncertain_fields=[],
+                jan_aushadhi_note=hit.jan_aushadhi_note if hit else "",
+            )
+        )
+
+    if not drafts:
+        raise HTTPException(status_code=400, detail="Medicine name cannot be empty.")
+
+    rx = await _create_pending_rx_from_drafts(
+        db,
+        care_profile_id=care_profile_id,
+        actor_user_id=payload.actor_user_id,
+        document_id=None,
+        doctor_name=payload.doctor_name.strip() or "Family Doctor",
+        clinic_name=payload.clinic_name.strip() or "Manual Entry",
+        clinic_phone=payload.clinic_phone.strip(),
+        extraction_source="manual_entry",
+        notes="Entered manually. Review CareSafe checks and click Verify & Activate.",
+        drafts=drafts,
+    )
     return {"prescription_id": rx.id, "reference_code": rx.reference_code}
 
 

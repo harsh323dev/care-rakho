@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, FileUp, Phone, ShieldAlert, Sparkles } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FileUp, Phone, PlusCircle, ShieldAlert, Sparkles } from "lucide-react";
 import type { AppLanguage, PrescriptionItem, PrescriptionRegimen } from "@/lib/types";
 
 interface MedsTabProps {
@@ -10,6 +10,15 @@ interface MedsTabProps {
   canVerifyRx: boolean;
   onUploadFile: (file: File) => Promise<string | null>;
   onLoadSample: (scenario: "allergy_conflict" | "duplicate_paracetamol") => Promise<void>;
+  onCreateManualRx: (payload: {
+    doctor_name: string;
+    brand_name: string;
+    strength: string;
+    course_type: "fixed_duration" | "ongoing" | "as_needed_sos";
+    schedule_slots: string[];
+    timing_instruction: string;
+    duration_days: number | null;
+  }) => Promise<string | null>;
   onVerifyPrescription: (
     rx: PrescriptionItem,
     editedRegimens: Array<{
@@ -32,9 +41,18 @@ export function MedsTab({
   canVerifyRx,
   onUploadFile,
   onLoadSample,
+  onCreateManualRx,
   onVerifyPrescription,
 }: MedsTabProps) {
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [showManualForm, setShowManualForm] = useState(false);
+  const [manualDoctor, setManualDoctor] = useState("");
+  const [manualBrand, setManualBrand] = useState("");
+  const [manualStrength, setManualStrength] = useState("");
+  const [manualCourse, setManualCourse] = useState<"fixed_duration" | "ongoing" | "as_needed_sos">("fixed_duration");
+  const [manualSlot, setManualSlot] = useState("morning");
+  const [manualTiming, setManualTiming] = useState("After food");
+  const [manualDays, setManualDays] = useState("5");
   const [verifyFeedback, setVerifyFeedback] = useState<Record<string, string>>({});
   const [draftEdits, setDraftEdits] = useState<
     Record<
@@ -88,17 +106,121 @@ export function MedsTab({
             </p>
           </div>
           {canVerifyRx && (
-            <label className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-2xl bg-teal-700 px-5 font-semibold text-white hover:bg-teal-800">
-              <FileUp className="h-5 w-5" /> Upload Rx (Image / PDF)
-              <input
-                type="file"
-                accept="image/*,.pdf"
-                onChange={handleFileChange}
-                className="hidden"
-              />
-            </label>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setShowManualForm((prev) => !prev)}
+                className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-teal-700 bg-white px-4 font-semibold text-teal-800 hover:bg-teal-50"
+              >
+                <PlusCircle className="h-5 w-5" /> Add Medicine Manually
+              </button>
+              <label className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 rounded-2xl bg-teal-700 px-5 font-semibold text-white hover:bg-teal-800">
+                <FileUp className="h-5 w-5" /> Upload Rx (Image / PDF)
+                <input
+                  type="file"
+                  accept="image/*,.pdf"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+              </label>
+            </div>
           )}
         </div>
+
+        {showManualForm && canVerifyRx && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!manualBrand.trim()) return;
+              const err = await onCreateManualRx({
+                doctor_name: manualDoctor.trim() || "Family Doctor",
+                brand_name: manualBrand.trim(),
+                strength: manualStrength.trim(),
+                course_type: manualCourse,
+                schedule_slots: manualCourse === "as_needed_sos" ? ["sos"] : [manualSlot],
+                timing_instruction: manualTiming,
+                duration_days: manualCourse === "fixed_duration" ? parseInt(manualDays, 10) || 5 : null,
+              });
+              if (err) {
+                setUploadNotice(err);
+              } else {
+                setManualBrand("");
+                setManualStrength("");
+                setShowManualForm(false);
+                setUploadNotice("Manual medicine queued below — review CareSafe checks & click Verify & Activate.");
+              }
+            }}
+            className="mt-4 grid gap-3 rounded-2xl border border-teal-200 bg-teal-50/40 p-4 sm:grid-cols-3"
+          >
+            <input
+              type="text"
+              required
+              value={manualBrand}
+              onChange={(e) => setManualBrand(e.target.value)}
+              placeholder="Medicine (e.g. Dolo 650, Pan-D)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              value={manualStrength}
+              onChange={(e) => setManualStrength(e.target.value)}
+              placeholder="Strength (e.g. 500 mg)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              value={manualDoctor}
+              onChange={(e) => setManualDoctor(e.target.value)}
+              placeholder="Doctor Name (optional)"
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            />
+            <select
+              value={manualSlot}
+              onChange={(e) => setManualSlot(e.target.value)}
+              disabled={manualCourse === "as_needed_sos"}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="morning">Morning (Subah)</option>
+              <option value="afternoon">Afternoon (Dopahar)</option>
+              <option value="night">Night (Raat)</option>
+            </select>
+            <select
+              value={manualTiming}
+              onChange={(e) => setManualTiming(e.target.value)}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="Before food">Before food (Khali pet)</option>
+              <option value="After food">After food (Khane ke baad)</option>
+              <option value="At bedtime">At bedtime (Sone se pehle)</option>
+            </select>
+            <div className="flex gap-2">
+              <select
+                value={manualCourse}
+                onChange={(e) => setManualCourse(e.target.value as "fixed_duration" | "ongoing" | "as_needed_sos")}
+                className="flex-1 rounded-xl border border-slate-300 bg-white px-2 py-2 text-sm"
+              >
+                <option value="fixed_duration">Fixed days</option>
+                <option value="ongoing">Ongoing</option>
+                <option value="as_needed_sos">SOS</option>
+              </select>
+              {manualCourse === "fixed_duration" && (
+                <input
+                  type="number"
+                  min={1}
+                  value={manualDays}
+                  onChange={(e) => setManualDays(e.target.value)}
+                  className="w-16 rounded-xl border border-slate-300 bg-white px-2 py-2 text-sm"
+                />
+              )}
+              <button
+                type="submit"
+                className="rounded-xl bg-teal-700 px-4 py-2 text-sm font-bold text-white hover:bg-teal-800"
+              >
+                Queue
+              </button>
+            </div>
+          </form>
+        )}
 
         {canVerifyRx && (
           <div className="mt-4 flex flex-wrap items-center gap-2">

@@ -57,6 +57,17 @@ def normalize_medicine(raw_name: str) -> MedicineCatalogEntry | None:
     return best_entry if best_score >= 75.0 else None
 
 
+def normalize_allergy_substance(raw_substance: str) -> str:
+    """Normalize a patient-reported allergy name to its canonical lowercase salt key."""
+    cleaned = raw_substance.strip().lower()
+    if not cleaned:
+        return ""
+    hit = normalize_medicine(cleaned)
+    if hit and hit.salts:
+        return hit.salts[0]
+    return cleaned
+
+
 def _expand_allergy_salts(allergy_salt: str) -> set[str]:
     """Expand an allergy class (e.g., penicillin) into cross-reactive active salts."""
     normalized = allergy_salt.strip().lower()

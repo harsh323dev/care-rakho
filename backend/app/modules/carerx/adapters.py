@@ -1,4 +1,4 @@
-"""Dual-Mode CareRx extraction adapters (PyMuPDF + Gemini Flash / Ollama / Zero-Key fallback)."""
+"""Dual-Mode CareRx extraction adapters (PyMuPDF + Groq Vision / Gemini / Ollama / Zero-Key fallback)."""
 
 import base64
 import json
@@ -10,6 +10,14 @@ import pymupdf
 
 from app.core.config import Settings
 from app.modules.caresafe.rules import normalize_medicine
+
+RX_EXTRACTION_PROMPT = (
+    "Extract prescription details from this synthetic demo document into strict JSON with keys: "
+    'doctor_name, clinic_name, clinic_phone, regimens (array of {brand_name, strength, '
+    'course_type: "fixed_duration"|"ongoing"|"as_needed_sos", schedule_slots: ["morning"|"afternoon"|"night"|"sos"], '
+    'timing_instruction, duration_days: integer|null, uncertain_fields: array of strings}). '
+    "Never guess unreadable fields; list unreadable field names in uncertain_fields."
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,23 @@ def _extract_pdf_text(file_bytes: bytes) -> str:
         return "\n".join(page.get_text("text") for page in doc).strip()
     except Exception:
         return ""
+
+
+def _render_pdf_first_page_png(file_bytes: bytes) -> bytes | None:
+    """Render first page of a scanned PDF as PNG bytes for image-based vision models."""
+    try:
+        doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+        if len(doc) == 0:
+            return None
+        return doc[0].get_pixmap(dpi=150).tobytes("png")
+    except Exception:
+        return None
+
+
+def _parse_json_payload(raw_text: str) -> dict[str, object]:
+    """Parse strict JSON or extract first JSON object block from model text."""
+    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    return dict(json.loads(match.group(0) if match else raw_text))
 
 
 def _parse_text_deterministically(raw_text: str) -> list[ExtractedRegimenDraft]:
@@ -146,13 +171,120 @@ def _enrich_raw_items(raw_items: list[dict[str, object]]) -> list[ExtractedRegim
     return results
 
 
+def _build_ai_result(
+    parsed: dict[str, object],
+    source: str,
+) -> PrescriptionExtractionResult:
+    """Convert parsed JSON dictionary from any vision model into a pending draft."""
+    raw_regimens = parsed.get("regimens")
+    items = list(raw_regimens) if isinstance(raw_regimens, list) else []
+    return PrescriptionExtractionResult(
+        doctor_name=str(parsed.get("doctor_name") or "Verify Doctor Name"),
+        clinic_name=str(parsed.get("clinic_name") or "Uploaded Clinic"),
+        clinic_phone=str(parsed.get("clinic_phone") or ""),
+        regimens=_enrich_raw_items(items),
+        extraction_source=source,
+        notice="AI draft extracted. Mandatory human verification required before activating schedule.",
+    )
+
+
+async def _extract_with_groq_vision(
+    image_bytes: bytes,
+    image_mime: str,
+    api_key: str,
+) -> PrescriptionExtractionResult:
+    """Extract prescription JSON using Groq multimodal vision (qwen/qwen3.8-27b)."""
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": "qwen/qwen3.8-27b",
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": RX_EXTRACTION_PROMPT},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{image_mime};base64,{encoded}"},
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+        resp.raise_for_status()
+        raw_text = resp.json()["choices"][0]["message"]["content"]
+        return _build_ai_result(_parse_json_payload(raw_text), "groq_qwen3_vision")
+
+
+async def _extract_with_gemini(
+    file_bytes: bytes,
+    mime: str,
+    api_key: str,
+) -> PrescriptionExtractionResult:
+    """Extract prescription JSON using Gemini 3.8 Flash multimodal endpoint."""
+    encoded = base64.b64encode(file_bytes).decode("ascii")
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+            params={"key": api_key},
+            json={
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": RX_EXTRACTION_PROMPT},
+                            {"inline_data": {"mime_type": mime, "data": encoded}},
+                        ]
+                    }
+                ],
+                "generationConfig": {"responseMimeType": "application/json"},
+            },
+        )
+        resp.raise_for_status()
+        raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return _build_ai_result(_parse_json_payload(raw_text), "gemini_flash_vision")
+
+
+async def _extract_with_ollama(
+    image_bytes: bytes,
+    base_url: str,
+    model_name: str,
+) -> PrescriptionExtractionResult:
+    """Extract prescription JSON using a local Ollama multimodal model."""
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(
+            f"{base_url.rstrip('/')}/api/chat",
+            json={
+                "model": model_name,
+                "stream": False,
+                "format": "json",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": RX_EXTRACTION_PROMPT,
+                        "images": [encoded],
+                    }
+                ],
+            },
+        )
+        resp.raise_for_status()
+        raw_text = resp.json()["message"]["content"]
+        return _build_ai_result(_parse_json_payload(raw_text), "ollama_local_vision")
+
+
 async def extract_prescription_content(
     file_bytes: bytes,
     filename: str,
     content_type: str,
     settings: Settings,
 ) -> PrescriptionExtractionResult:
-    """Extract prescription structure cleanly with PDF fallback and explicit zero-key notices."""
+    """Extract prescription structure cleanly with PDF, Groq Vision, Gemini, Ollama, and zero-key fallback."""
     is_pdf = content_type == "application/pdf" or filename.lower().endswith(".pdf")
     if is_pdf:
         pdf_text = _extract_pdf_text(file_bytes)
@@ -168,63 +300,57 @@ async def extract_prescription_content(
                     notice="Digital PDF parsed locally. Review highlighted fields before verifying.",
                 )
 
+    groq_key = settings.groq_api_key.strip()
     gemini_key = settings.gemini_api_key.strip()
-    if gemini_key:
-        prompt = (
-            "Extract prescription details from this synthetic demo document into strict JSON with keys: "
-            'doctor_name, clinic_name, clinic_phone, regimens (array of {brand_name, strength, '
-            'course_type: "fixed_duration"|"ongoing"|"as_needed_sos", schedule_slots: ["morning"|"afternoon"|"night"|"sos"], '
-            'timing_instruction, duration_days: integer|null, uncertain_fields: array of strings}). '
-            "Never guess unreadable fields; list unreadable field names in uncertain_fields."
-        )
-        encoded = base64.b64encode(file_bytes).decode("ascii")
-        mime = content_type or ("application/pdf" if is_pdf else "image/png")
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
-                    params={"key": gemini_key},
-                    json={
-                        "contents": [
-                            {
-                                "parts": [
-                                    {"text": prompt},
-                                    {"inline_data": {"mime_type": mime, "data": encoded}},
-                                ]
-                            }
-                        ],
-                        "generationConfig": {"responseMimeType": "application/json"},
-                    },
-                )
-                resp.raise_for_status()
-                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(raw_text)
-                return PrescriptionExtractionResult(
-                    doctor_name=str(parsed.get("doctor_name") or "Verify Doctor Name"),
-                    clinic_name=str(parsed.get("clinic_name") or "Uploaded Clinic"),
-                    clinic_phone=str(parsed.get("clinic_phone") or ""),
-                    regimens=_enrich_raw_items(list(parsed.get("regimens") or [])),
-                    extraction_source="gemini_flash_vision",
-                    notice="AI draft extracted. Mandatory human verification required before activating schedule.",
-                )
-        except Exception as exc:
-            return PrescriptionExtractionResult(
-                doctor_name="Manual Review Needed",
-                clinic_name="Uploaded Document Saved",
-                clinic_phone="",
-                regimens=[],
-                extraction_source="vision_fallback",
-                notice=f"Cloud vision parsing failed ({type(exc).__name__}). Document saved safely—add medicines manually.",
-            )
+    ollama_url = settings.ollama_base_url.strip()
 
+    image_bytes = file_bytes
+    image_mime = content_type or "image/png"
+    if is_pdf:
+        rendered_png = _render_pdf_first_page_png(file_bytes)
+        if rendered_png is not None:
+            image_bytes = rendered_png
+            image_mime = "image/png"
+
+    if not groq_key and not gemini_key and not ollama_url:
+        return PrescriptionExtractionResult(
+            doctor_name="Manual Verification Needed",
+            clinic_name="Uploaded Document Saved",
+            clinic_phone="",
+            regimens=[],
+            extraction_source="key_not_set",
+            notice=(
+                "Vision AI key not set (set GROQ_API_KEY, GEMINI_API_KEY, or OLLAMA_BASE_URL for live OCR). "
+                "Your original document was saved safely—add medicines manually below or test the pre-loaded Sample Rx."
+            ),
+        )
+
+    last_error: Exception | None = None
+    if groq_key and image_mime.startswith("image/"):
+        try:
+            return await _extract_with_groq_vision(image_bytes, image_mime, groq_key)
+        except Exception as exc:
+            last_error = exc
+
+    if gemini_key:
+        try:
+            mime = content_type or ("application/pdf" if is_pdf else "image/png")
+            return await _extract_with_gemini(file_bytes, mime, gemini_key)
+        except Exception as exc:
+            last_error = exc
+
+    if ollama_url and image_mime.startswith("image/"):
+        try:
+            return await _extract_with_ollama(image_bytes, ollama_url, settings.ollama_model)
+        except Exception as exc:
+            last_error = exc
+
+    err_name = type(last_error).__name__ if last_error else "UnsupportedFormat"
     return PrescriptionExtractionResult(
-        doctor_name="Manual Verification Needed",
+        doctor_name="Manual Review Needed",
         clinic_name="Uploaded Document Saved",
         clinic_phone="",
         regimens=[],
-        extraction_source="key_not_set",
-        notice=(
-            "Vision AI key not set (set GEMINI_API_KEY in .env for live image OCR). "
-            "Your original document was saved safely—add medicines manually below or test the pre-loaded Sample Rx."
-        ),
+        extraction_source="vision_fallback",
+        notice=f"AI vision parsing unavailable ({err_name}). Document saved safely—add medicines manually.",
     )
