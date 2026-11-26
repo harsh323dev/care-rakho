@@ -36,13 +36,6 @@ export function CareRakhoApp() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const initialRoutedRef = useRef(false);
 
-  useEffect(() => {
-    const saved = typeof window !== "undefined" ? window.localStorage.getItem("carerakho_token") : null;
-    if (saved) {
-      setAuthToken(saved);
-    }
-  }, []);
-
   const loadAll = useCallback(
     async (
       actorOverride?: string,
@@ -51,7 +44,12 @@ export function CareRakhoApp() {
       routeToDefaultTab = false
     ) => {
       const actorParam = actorOverride ?? actorSlugOrId;
-      const effectiveToken = tokenOverride !== undefined ? tokenOverride : authToken;
+      const storedToken =
+        typeof window !== "undefined" ? window.localStorage.getItem("carerakho_token") : null;
+      const effectiveToken = tokenOverride !== undefined ? tokenOverride : storedToken;
+      if (effectiveToken) {
+        setAuthToken(effectiveToken);
+      }
       const familyHeaders: HeadersInit = effectiveToken
         ? { Authorization: `Bearer ${effectiveToken}` }
         : {};
@@ -70,6 +68,14 @@ export function CareRakhoApp() {
 
       const family: FamilyOverviewResponse = await familyRes.json();
       setFamilyOverview(family);
+
+      // If stored auth token expired or no longer matches an account, fall back cleanly to Demo Mode
+      if (effectiveToken && family.active_actor && ["ramesh", "sunita", "priya"].includes(family.active_actor.slug)) {
+        if (typeof window !== "undefined") {
+          window.localStorage.removeItem("carerakho_token");
+        }
+        setAuthToken(null);
+      }
 
       const actorId = family.active_actor?.id || "";
       const ownProfile = family.members.find((m) => m.is_owner) ?? family.members[0];
@@ -120,7 +126,7 @@ export function CareRakhoApp() {
         setActiveTab(rxList.length === 0 ? "meds" : "voice");
       }
     },
-    [actorSlugOrId, authToken]
+    [actorSlugOrId]
   );
 
   useEffect(() => {

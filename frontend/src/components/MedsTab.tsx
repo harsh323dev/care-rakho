@@ -452,6 +452,9 @@ export function MedsTab({
                         };
                       });
                       const res = await onVerifyPrescription(rx, payload);
+                      if (res.ok) {
+                        setUploadNotice(null);
+                      }
                       setVerifyFeedback((prev) => ({
                         ...prev,
                         [rx.id]: res.ok

@@ -224,6 +224,28 @@ async def test_patient_aware_voice_qa_and_general_health(
     assert general_qa.json()["intent"] == "general_health"
     assert "acidity" in general_qa.json()["reply_en"].lower()
 
+    hindi_schedule = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "आज कौनसी दवाई लेनी है?",
+        },
+    )
+    assert hindi_schedule.status_code == 200
+    assert hindi_schedule.json()["intent"] == "ask_schedule"
+
+    hindi_urgent = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "सीने में दर्द और चक्कर आ रहे हैं",
+        },
+    )
+    assert hindi_urgent.status_code == 200
+    assert hindi_urgent.json()["is_urgent"] is True
+
 
 @pytest.mark.asyncio
 async def test_open_source_auth_onboarding_and_manual_rx_flow(

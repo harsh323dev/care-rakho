@@ -341,18 +341,18 @@ export function FamilyTab({
                 setFeedback(err || `Added allergy "${allergyInput.trim()}" to CareSafe guard.`);
                 if (!err) setAllergyInput("");
               }}
-              className="flex gap-2"
+              className="flex flex-col gap-2 sm:flex-row"
             >
               <input
                 type="text"
                 value={allergyInput}
                 onChange={(e) => setAllergyInput(e.target.value)}
                 placeholder="Add allergy (e.g. Penicillin, Sulfa)"
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
               <button
                 type="submit"
-                className="rounded-xl bg-rose-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-rose-800"
+                className="min-h-[40px] shrink-0 rounded-xl bg-rose-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-rose-800"
               >
                 + Allergy
               </button>
@@ -370,28 +370,30 @@ export function FamilyTab({
                 setFeedback(err || `Caregiver "${inviteEmail.trim()}" granted access.`);
                 if (!err) setInviteEmail("");
               }}
-              className="flex gap-2"
+              className="flex flex-col gap-2 sm:flex-row"
             >
               <input
                 type="text"
                 value={inviteEmail}
                 onChange={(e) => setInviteEmail(e.target.value)}
                 placeholder="Invite caregiver email or handle"
-                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
-              <input
-                type="text"
-                value={inviteRel}
-                onChange={(e) => setInviteRel(e.target.value)}
-                placeholder="Role"
-                className="w-28 rounded-xl border border-slate-300 px-2.5 py-2 text-sm"
-              />
-              <button
-                type="submit"
-                className="rounded-xl bg-teal-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-teal-800"
-              >
-                Invite
-              </button>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={inviteRel}
+                  onChange={(e) => setInviteRel(e.target.value)}
+                  placeholder="Role"
+                  className="min-w-0 flex-1 rounded-xl border border-slate-300 px-2.5 py-2 text-sm sm:w-28 sm:flex-initial"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[40px] shrink-0 rounded-xl bg-teal-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-teal-800"
+                >
+                  Invite
+                </button>
+              </div>
             </form>
           </div>
 

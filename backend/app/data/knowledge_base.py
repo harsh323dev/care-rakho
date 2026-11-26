@@ -155,26 +155,37 @@ INTERACTION_RULES: dict[tuple[str, str], dict[str, str]] = {
     },
 }
 
-# Deterministic red-flag symptom keywords (Hindi / Hinglish / English).
+# Deterministic red-flag symptom keywords (Hindi Devanagari / Hinglish / English).
 RED_FLAG_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("chest pain", "Chest pain reported"),
     ("seene mein dard", "Chest pain reported"),
     ("chhati mein dard", "Chest pain reported"),
+    ("सीने में दर्द", "Chest pain reported"),
+    ("छाती में दर्द", "Chest pain reported"),
     ("breathing", "Breathing difficulty reported"),
     ("saans", "Breathing difficulty reported"),
+    ("सांस", "Breathing difficulty reported"),
+    ("साँस", "Breathing difficulty reported"),
     ("chakkar", "Dizziness after medication reported"),
+    ("चक्कर", "Dizziness after medication reported"),
     ("dizz", "Dizziness reported"),
     ("faint", "Fainting / syncope risk reported"),
     ("behosh", "Unconsciousness / fainting risk reported"),
+    ("बेहोश", "Unconsciousness / fainting risk reported"),
     ("overdose", "Suspected medication overdose"),
+    ("ओवरडोज", "Suspected medication overdose"),
     ("zyada goli", "Possible extra dose / overdose reported"),
     ("double dose", "Possible double dose reported"),
     ("do baar le li", "Possible double dose reported"),
+    ("दो बार", "Possible double dose reported"),
     ("galat dawai", "Wrong medicine taken"),
+    ("गलत दवाई", "Wrong medicine taken"),
     ("wrong medicine", "Wrong medicine taken"),
     ("swelling", "Possible allergic swelling"),
     ("sujan", "Possible allergic swelling"),
+    ("सूजन", "Possible allergic swelling"),
     ("rash", "Possible allergic skin reaction"),
     ("bleeding", "Bleeding reported"),
     ("khoon", "Bleeding reported"),
+    ("खून", "Bleeding reported"),
 )

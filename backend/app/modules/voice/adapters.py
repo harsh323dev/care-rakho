@@ -34,17 +34,17 @@ class ParsedVoiceIntent:
 
 
 def _detect_slot_hint(lowered: str) -> str | None:
-    if any(k in lowered for k in ("subah", "morning", "nashte", "breakfast")):
+    if any(k in lowered for k in ("subah", "morning", "nashte", "breakfast", "सुबह", "नाश्ते")):
         return "morning"
-    if any(k in lowered for k in ("dopahar", "afternoon", "lunch")):
+    if any(k in lowered for k in ("dopahar", "afternoon", "lunch", "दोपहर")):
         return "afternoon"
-    if any(k in lowered for k in ("raat", "night", "dinner", "sone")):
+    if any(k in lowered for k in ("raat", "night", "dinner", "sone", "evening", "रात", "शाम", "सोने")):
         return "night"
     return None
 
 
 def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
-    """Parse Hindi, Hinglish, and English voice phrases cleanly with zero LLM dependency."""
+    """Parse Hindi (Devanagari), Hinglish, and English voice phrases cleanly with zero LLM dependency."""
     lowered = transcript.strip().lower()
     is_red_flag, reasons, _ = evaluate_symptom_red_flags(lowered)
     slot_hint = _detect_slot_hint(lowered)
@@ -61,7 +61,20 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
         )
 
     # Ambiguity or deferral MUST stay unconfirmed (never confirm intake).
-    if any(k in lowered for k in ("shayad", "baad mein", "later", "maybe", "pata nahi", "not sure")):
+    if any(
+        k in lowered
+        for k in (
+            "shayad",
+            "baad mein",
+            "later",
+            "maybe",
+            "pata nahi",
+            "not sure",
+            "शायद",
+            "बाद में",
+            "पता नहीं",
+        )
+    ):
         return ParsedVoiceIntent(
             intent="ambiguous_intake",
             confidence=0.85,
@@ -72,7 +85,20 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             provider="local_deterministic",
         )
 
-    if any(k in lowered for k in ("bhool", "miss", "nahi li", "not taken", "forgot", "skip")):
+    if any(
+        k in lowered
+        for k in (
+            "bhool",
+            "miss",
+            "nahi li",
+            "not taken",
+            "forgot",
+            "skip",
+            "भूल",
+            "नहीं ली",
+            "छूट",
+        )
+    ):
         return ParsedVoiceIntent(
             intent="report_missed",
             confidence=0.92,
@@ -96,7 +122,15 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             "empty stomach",
             "before food",
             "after food",
+            "can i eat",
+            "should i eat",
             "bhojan",
+            "खाना",
+            "खा लूं",
+            "खा लूँ",
+            "खा सकता",
+            "खा सकती",
+            "खाली पेट",
         )
     ):
         return ParsedVoiceIntent(
@@ -120,11 +154,18 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             "aaj ki dawai",
             "which medicine",
             "what medicine",
+            "medicines today",
             "today's dose",
             "next dose",
             "bachi hai",
             "refill",
             "khatam",
+            "कौनसी दवाई",
+            "कौन सी दवाई",
+            "कौनसी गोली",
+            "लेनी है",
+            "आज की दवाई",
+            "बची है",
         )
     ):
         return ParsedVoiceIntent(
@@ -137,7 +178,20 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             provider="local_deterministic",
         )
 
-    if any(k in lowered for k in ("allergy", "allergies", "bimari", "condition", "avoid", "nahi leni")):
+    if any(
+        k in lowered
+        for k in (
+            "allergy",
+            "allergies",
+            "bimari",
+            "condition",
+            "avoid",
+            "nahi leni",
+            "एलर्जी",
+            "बीमारी",
+            "बचना",
+        )
+    ):
         return ParsedVoiceIntent(
             intent="ask_profile_health",
             confidence=0.90,
@@ -148,7 +202,22 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             provider="local_deterministic",
         )
 
-    if any(k in lowered for k in ("samjha", "explain", "prescription", "parchi", "kis liye", "sasti", "generic")):
+    if any(
+        k in lowered
+        for k in (
+            "samjha",
+            "explain",
+            "prescription",
+            "parchi",
+            "kis liye",
+            "sasti",
+            "generic",
+            "समझा",
+            "पर्ची",
+            "किस लिए",
+            "सस्ती",
+        )
+    ):
         return ParsedVoiceIntent(
             intent="explain_rx",
             confidence=0.90,
@@ -159,7 +228,23 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             provider="local_deterministic",
         )
 
-    if any(k in lowered for k in ("haan", "le li", "kha li", "taken", "took", "done with")):
+    if any(
+        k in lowered
+        for k in (
+            "haan",
+            "le li",
+            "kha li",
+            "taken",
+            "took",
+            "done with",
+            "mark morning",
+            "mark night",
+            "हाँ",
+            "हां",
+            "ले ली",
+            "खा ली",
+        )
+    ):
         return ParsedVoiceIntent(
             intent="confirm_intake",
             confidence=0.92,
@@ -172,7 +257,29 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
 
     if any(
         k in lowered
-        for k in ("kya karu", "kya khau", "chai", "coffee", "paani", "sugar", "bp", "gas", "kaise", "can i", "should i", "?")
+        for k in (
+            "kya karu",
+            "kya karein",
+            "kya khau",
+            "chai",
+            "coffee",
+            "paani",
+            "sugar",
+            "bp",
+            "gas",
+            "neend",
+            "sleep",
+            "kaise",
+            "can i",
+            "should i",
+            "what should",
+            "how to",
+            "क्या करूं",
+            "क्या करें",
+            "चाय",
+            "नींद",
+            "?",
+        )
     ):
         return ParsedVoiceIntent(
             intent="general_health",
@@ -184,7 +291,10 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             provider="local_deterministic",
         )
 
-    if any(k in lowered for k in ("dard", "bukhar", "fever", "headache", "pain", "acidity", "tabiyat")):
+    if any(
+        k in lowered
+        for k in ("dard", "bukhar", "fever", "headache", "pain", "acidity", "tabiyat", "दर्द", "बुखार", "तबीयत")
+    ):
         return ParsedVoiceIntent(
             intent="report_symptom",
             confidence=0.80,
@@ -440,10 +550,16 @@ def build_deterministic_qa_reply(
             "Goli hamesha saade paani ke saath lein, chai ya coffee ke saath nahi.",
         )
 
-    if any(k in lowered for k in ("acidity", "gas", "heartburn", "jalan")):
+    if any(k in lowered for k in ("acidity", "gas", "heartburn", "jalan", "एसिडिटी", "गैस")):
         return (
             "For mild acidity, drink lukewarm water, avoid lying down for 30 minutes after meals, and check if your doctor prescribed an antacid/PPI before food.",
             "Halki acidity ke liye gunguna paani piyein, khane ke turant baad na letein. Agar jalan zyada ho toh doctor se poochein.",
+        )
+
+    if any(k in lowered for k in ("neend", "sleep", "insomnia", "sone", "नींद")):
+        return (
+            "Keep a consistent bedtime, avoid tea/coffee or screens 1 hour before sleep, and never take sleeping pills without consulting your doctor.",
+            "Sone se 1 ghante pehle chai aur mobile band karein aur samay par letein. Doctor ki salah ke bina neend ki goli bilkul na lein.",
         )
 
     if any(k in lowered for k in ("sugar", "diabetes", "bp", "blood pressure")):
@@ -515,6 +631,14 @@ async def answer_patient_query(
                 raw = resp.json()["choices"][0]["message"]["content"]
                 provider = "groq_patient_qa"
             else:
+                ollama_messages = (
+                    [{"role": "user", "content": user_prompt}]
+                    if settings.ollama_model.startswith("carerakho")
+                    else [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ]
+                )
                 resp = await client.post(
                     f"{ollama_url}/api/chat",
                     json={
@@ -522,11 +646,8 @@ async def answer_patient_query(
                         "stream": False,
                         "format": "json",
                         "keep_alive": "10m",
-                        "options": {"num_ctx": 1536, "num_predict": 260, "temperature": 0.2},
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
+                        "options": {"num_ctx": 1536, "num_predict": 220, "temperature": 0.2},
+                        "messages": ollama_messages,
                     },
                 )
                 resp.raise_for_status()
