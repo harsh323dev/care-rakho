@@ -1,6 +1,7 @@
 """Async SQLAlchemy database engine, session factory, and initialization."""
 
 from collections.abc import AsyncGenerator
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -16,14 +17,35 @@ class Base(DeclarativeBase):
     """Base declarative class for all CareRakho ORM models."""
 
 
-settings = get_settings()
+def normalize_async_db_url(raw_url: str) -> tuple[str, dict[str, object]]:
+    """Normalize Neon/Render Postgres URLs for asyncpg (stripping unsupported sslmode params)."""
+    if raw_url.startswith("sqlite"):
+        return raw_url, {"check_same_thread": False}
 
-connect_args = (
-    {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
-)
+    url = raw_url
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+
+    parsed = urlparse(url)
+    query_items = dict(parse_qsl(parsed.query))
+    needs_ssl = (
+        query_items.pop("sslmode", "").lower() in {"require", "verify-ca", "verify-full"}
+        or "neon.tech" in (parsed.hostname or "")
+    )
+    query_items.pop("channel_binding", None)
+
+    cleaned_url = urlunparse(parsed._replace(query=urlencode(query_items)))
+    connect_args: dict[str, object] = {"ssl": True} if needs_ssl else {}
+    return cleaned_url, connect_args
+
+
+settings = get_settings()
+db_url, connect_args = normalize_async_db_url(settings.database_url)
 
 engine = create_async_engine(
-    settings.database_url,
+    db_url,
     echo=False,
     pool_pre_ping=True,
     connect_args=connect_args,

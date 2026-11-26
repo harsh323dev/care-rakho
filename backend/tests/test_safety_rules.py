@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.core.database import normalize_async_db_url
 from app.modules.carerecovery.rules import resolve_dose_transition
 from app.modules.carerx.rules import (
     RegimenVerificationInput,
@@ -97,3 +98,11 @@ def test_carerecovery_never_confirms_on_ambiguity_or_timeout() -> None:
 
     with pytest.raises(ValueError):
         resolve_dose_transition("scheduled", "invalid_action")
+
+
+def test_normalize_neon_postgres_url_for_asyncpg() -> None:
+    cleaned, kwargs = normalize_async_db_url(
+        "postgresql://user:pass@ep-cool.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+    )
+    assert cleaned == "postgresql+asyncpg://user:pass@ep-cool.ap-southeast-1.aws.neon.tech/neondb"
+    assert kwargs == {"ssl": True}
