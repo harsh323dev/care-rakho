@@ -1,0 +1,9 @@
+{
+  "name": "CareRakho — Your Personal Healthcare Companion",
+  "short_name": "CareRakho",
+  "description": "Multilingual, voice-first healthcare companion for families",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#0F766E"
+}

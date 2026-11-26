@@ -1,0 +1,176 @@
+"""Async FastAPI integration tests covering zero-key boot, CareSafe gates, CareCircle consent, and voice."""
+
+import pytest
+from httpx import AsyncClient
+
+
+@pytest.mark.asyncio
+async def test_zero_key_system_status_and_multi_patient_family_overview(
+    api_client: AsyncClient,
+) -> None:
+    health = await api_client.get("/healthz")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    status_resp = await api_client.get("/api/v1/system/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["ai"]["mode"] == "local_safe_mode"
+
+    # Priya is BOTH a caregiver (for Ramesh & Sunita) AND a patient (My Health: Thyronorm)
+    priya_family = await api_client.get("/api/v1/family/overview", params={"actor_user_id": "priya"})
+    assert priya_family.status_code == 200
+    members = priya_family.json()["members"]
+    slugs = {m["slug"] for m in members}
+    assert slugs == {"ramesh", "sunita", "priya"}
+    priya_card = next(m for m in members if m["slug"] == "priya")
+    assert priya_card["is_owner"] is True
+    assert priya_card["relationship_label"] == "My Health"
+
+
+@pytest.mark.asyncio
+async def test_consent_revocation_immediately_blocks_caregiver_access(
+    api_client: AsyncClient,
+) -> None:
+    ramesh_family = await api_client.get(
+        "/api/v1/family/overview", params={"actor_user_id": "ramesh"}
+    )
+    data = ramesh_family.json()
+    ramesh_user_id = data["active_actor"]["id"]
+    ramesh_card = next(m for m in data["members"] if m["slug"] == "ramesh")
+    priya_grant_id = ramesh_card["caregiver_grants"][0]["membership_id"]
+
+    priya_overview = await api_client.get(
+        "/api/v1/family/overview", params={"actor_user_id": "priya"}
+    )
+    priya_user_id = priya_overview.json()["active_actor"]["id"]
+
+    # Before revocation: Priya can view Ramesh's adherence
+    before = await api_client.get(
+        f"/api/v1/profiles/{ramesh_card['care_profile_id']}/today",
+        params={"actor_user_id": priya_user_id},
+    )
+    assert before.status_code == 200
+
+    # Ramesh revokes Priya's consent
+    revoke = await api_client.patch(
+        f"/api/v1/family/consents/{priya_grant_id}",
+        json={"actor_user_id": ramesh_user_id, "status": "revoked"},
+    )
+    assert revoke.status_code == 200
+    assert revoke.json()["status"] == "revoked"
+
+    # Immediately blocked on next request
+    after = await api_client.get(
+        f"/api/v1/profiles/{ramesh_card['care_profile_id']}/today",
+        params={"actor_user_id": priya_user_id},
+    )
+    assert after.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_allergy_sample_rx_blocked_and_zero_key_upload_graceful(
+    api_client: AsyncClient,
+) -> None:
+    ramesh_family = await api_client.get(
+        "/api/v1/family/overview", params={"actor_user_id": "ramesh"}
+    )
+    ramesh_id = ramesh_family.json()["active_actor"]["id"]
+    ramesh_profile_id = next(
+        m["care_profile_id"] for m in ramesh_family.json()["members"] if m["slug"] == "ramesh"
+    )
+
+    # Zero-key image upload saves file cleanly and returns notice without crashing
+    upload = await api_client.post(
+        f"/api/v1/profiles/{ramesh_profile_id}/prescriptions/upload",
+        data={"actor_user_id": ramesh_id},
+        files={"file": ("rx.png", b"fake-png-bytes", "image/png")},
+    )
+    assert upload.status_code == 200
+    assert upload.json()["extraction_source"] == "key_not_set"
+    assert "not set" in upload.json()["notice"].lower()
+
+    # Load synthetic Augmentin sample for Penicillin-allergic Ramesh -> verify must block
+    sample = await api_client.post(
+        f"/api/v1/profiles/{ramesh_profile_id}/prescriptions/sample",
+        json={"actor_user_id": ramesh_id, "scenario": "allergy_conflict"},
+    )
+    assert sample.status_code == 200
+    rx_id = sample.json()["prescription_id"]
+
+    verify_blocked = await api_client.post(
+        f"/api/v1/prescriptions/{rx_id}/verify",
+        json={
+            "actor_user_id": ramesh_id,
+            "regimens": [
+                {
+                    "brand_name": "Augmentin 625",
+                    "strength": "625 mg",
+                    "course_type": "fixed_duration",
+                    "schedule_slots": ["morning", "night"],
+                    "duration_days": 5,
+                    "include": True,
+                    "confirmed_accurate": True,
+                }
+            ],
+        },
+    )
+    assert verify_blocked.status_code == 422
+    assert "allergy" in verify_blocked.json()["detail"]["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_voice_turns_confirm_ambiguous_and_red_flag_escalation(
+    api_client: AsyncClient,
+) -> None:
+    ramesh_family = await api_client.get(
+        "/api/v1/family/overview", params={"actor_user_id": "ramesh"}
+    )
+    ramesh_id = ramesh_family.json()["active_actor"]["id"]
+    ramesh_profile_id = next(
+        m["care_profile_id"] for m in ramesh_family.json()["members"] if m["slug"] == "ramesh"
+    )
+
+    # 1. Ambiguous phrase keeps doses unconfirmed
+    ambig = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "Shayad baad mein lungi",
+        },
+    )
+    assert ambig.status_code == 200
+    assert ambig.json()["intent"] == "ambiguous_intake"
+    assert len(ambig.json()["candidate_doses"]) >= 1
+
+    # 2. Explicit Hinglish confirmation logs morning doses
+    confirm = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "Haan, subah ki dawai le li",
+        },
+    )
+    assert confirm.status_code == 200
+    assert confirm.json()["intent"] == "confirm_intake"
+
+    today_after = await api_client.get(
+        f"/api/v1/profiles/{ramesh_profile_id}/today",
+        params={"actor_user_id": ramesh_id},
+    )
+    morning_doses = [d for d in today_after.json()["doses"] if d["slot_label"] == "morning"]
+    assert all(d["status"] == "confirmed_intake" for d in morning_doses)
+
+    # 3. Urgent symptom escalates immediately and alerts CareCircle
+    urgent = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "Dawai lene ke baad chakkar aa rahe hain",
+        },
+    )
+    assert urgent.status_code == 200
+    assert urgent.json()["is_urgent"] is True
+    assert urgent.json()["urgent_guidance"] is not None

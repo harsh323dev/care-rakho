@@ -1,0 +1,205 @@
+export type AppLanguage = "hinglish" | "hi" | "en";
+
+export interface SystemStatus {
+  app: string;
+  environment: string;
+  ai: {
+    mode: string;
+    groq_stt_enabled: boolean;
+    gemini_vision_enabled: boolean;
+    ollama_enabled: boolean;
+    stt_label: string;
+    rx_vision_label: string;
+  };
+}
+
+export interface FamilyUser {
+  id: string;
+  slug: string;
+  display_name: string;
+  preferred_language: string;
+}
+
+export interface CaregiverGrant {
+  membership_id: string;
+  caregiver_name: string;
+  relationship_label: string;
+  status: "active" | "revoked";
+  can_view_adherence: boolean;
+  can_receive_alerts: boolean;
+  can_verify_rx: boolean;
+  can_view_documents: boolean;
+}
+
+export interface SafetyAlertItem {
+  id: string;
+  alert_type: string;
+  severity: "info" | "warning" | "urgent";
+  title: string;
+  message_en: string;
+  message_hi: string;
+  source_citation: string;
+  created_at: string;
+}
+
+export interface FamilyMemberCard {
+  care_profile_id: string;
+  slug: string;
+  display_name: string;
+  age: number;
+  relationship_label: string;
+  is_owner: boolean;
+  consent_active: boolean;
+  conditions: string[];
+  allergies: string[];
+  emergency_contact: string;
+  pending_rx_count: number;
+  dose_summary: {
+    total: number;
+    confirmed: number;
+    missed: number;
+    unconfirmed: number;
+  } | null;
+  alerts: SafetyAlertItem[];
+  permissions: {
+    can_view_adherence: boolean;
+    can_receive_alerts: boolean;
+    can_verify_rx: boolean;
+    can_view_documents: boolean;
+  };
+  caregiver_grants: CaregiverGrant[];
+}
+
+export interface FamilyOverviewResponse {
+  users: FamilyUser[];
+  active_actor: FamilyUser | null;
+  members: FamilyMemberCard[];
+}
+
+export interface DoseEventItem {
+  id: string;
+  regimen_id: string;
+  brand_name: string;
+  salts: string[];
+  strength: string;
+  purpose_en: string;
+  purpose_hi: string;
+  timing_instruction: string;
+  slot_label: string;
+  scheduled_time_label: string;
+  status:
+    | "scheduled"
+    | "confirmed_intake"
+    | "reported_missed"
+    | "unconfirmed_intake"
+    | "skipped_sos";
+  confirmation_source: string;
+}
+
+export interface TodayCareResponse {
+  care_profile: {
+    id: string;
+    display_name: string;
+    age: number;
+    emergency_contact: string;
+    conditions: string[];
+  };
+  doses: DoseEventItem[];
+  active_regimens: Array<{
+    id: string;
+    brand_name: string;
+    salts: string[];
+    strength: string;
+    purpose_en: string;
+    purpose_hi: string;
+    course_type: string;
+    schedule_slots: string[];
+    timing_instruction: string;
+    remaining_units: number | null;
+    jan_aushadhi_note: string;
+  }>;
+  alerts: SafetyAlertItem[];
+}
+
+export interface PrescriptionRegimen {
+  id: string;
+  brand_name: string;
+  salts: string[];
+  strength: string;
+  purpose_en: string;
+  purpose_hi: string;
+  course_type: "fixed_duration" | "ongoing" | "as_needed_sos";
+  schedule_slots: string[];
+  timing_instruction: string;
+  duration_days: number | null;
+  calculated_total_units: number | null;
+  confidence_status: "high" | "uncertain";
+  uncertain_fields: string[];
+  jan_aushadhi_note: string;
+  is_active: boolean;
+}
+
+export interface PrescriptionItem {
+  id: string;
+  reference_code: string;
+  doctor_name: string;
+  clinic_name: string;
+  clinic_phone: string;
+  prescribed_date: string;
+  verification_status: "pending_verification" | "verified" | "rejected";
+  extraction_source: string;
+  notes: string;
+  document_accessible: boolean;
+  safety_preview: Array<{
+    alert_type: string;
+    severity: string;
+    title: string;
+    message_en: string;
+    message_hi: string;
+    source_citation: string;
+  }>;
+  regimens: PrescriptionRegimen[];
+}
+
+export interface VoiceTurnResponse {
+  transcript: string;
+  stt_provider: string;
+  nlu_provider?: string;
+  intent: string;
+  needs_confirmation: boolean;
+  is_urgent: boolean;
+  reply_en: string;
+  reply_hi: string;
+  notice?: string | null;
+  candidate_doses: Array<{
+    id: string;
+    brand_name: string;
+    slot_label: string;
+    status: string;
+  }>;
+  urgent_guidance?: {
+    id: string;
+    title: string;
+    message_en: string;
+    message_hi: string;
+    emergency_contact: string;
+  } | null;
+}
+
+export interface TimelineResponse {
+  care_profile_id: string;
+  events: Array<{
+    id: string;
+    category: string;
+    title: string;
+    summary: string;
+    provenance: string;
+    timestamp: string;
+  }>;
+  recent_audit_logs: Array<{
+    id: string;
+    action: string;
+    resource_type: string;
+    created_at: string;
+  }>;
+}

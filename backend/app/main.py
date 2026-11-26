@@ -1,0 +1,71 @@
+"""CareRakho FastAPI application entrypoint with auto-init and synthetic demo seeding."""
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.config import get_settings
+from app.core.database import AsyncSessionLocal, init_db
+from app.db.seed import seed_demo_data
+from app.modules.carecircle.router import router as carecircle_router
+from app.modules.carememory.router import router as carememory_router
+from app.modules.carerecovery.router import router as carerecovery_router
+from app.modules.carerx.router import router as carerx_router
+from app.modules.voice.router import router as voice_router
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Ensure DB tables and synthetic demo data exist before serving requests."""
+    settings = get_settings()
+    settings.upload_path()
+    await init_db()
+    if settings.demo_auto_seed:
+        async with AsyncSessionLocal() as session:
+            await seed_demo_data(session)
+    yield
+
+
+def create_app() -> FastAPI:
+    """Create and configure the CareRakho FastAPI modular monolith."""
+    settings = get_settings()
+    application = FastAPI(
+        title="CareRakho API",
+        version="0.1.0",
+        description="Voice-first personal healthcare companion with deterministic CareSafe guardrails.",
+        lifespan=lifespan,
+    )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    application.include_router(carecircle_router)
+    application.include_router(carerecovery_router)
+    application.include_router(carerx_router)
+    application.include_router(voice_router)
+    application.include_router(carememory_router)
+
+    @application.get("/healthz", tags=["system"])
+    async def healthz() -> dict[str, str]:
+        """Lightweight liveness check for Docker and cloud platforms."""
+        return {"status": "ok", "service": "carerakho-backend"}
+
+    @application.get("/api/v1/system/status", tags=["system"])
+    async def system_status() -> dict[str, object]:
+        """Expose non-secret Dual-Mode AI availability status."""
+        return {
+            "app": settings.app_name,
+            "environment": settings.environment,
+            "ai": settings.ai_capabilities(),
+        }
+
+    return application
+
+
+app = create_app()
