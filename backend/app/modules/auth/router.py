@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
@@ -20,6 +21,7 @@ from app.core.database import get_db
 from app.db.models import (
     CareCircle,
     CareProfile,
+    PasswordResetToken,
     PatientAllergy,
     User,
     UserCredential,
@@ -48,6 +50,20 @@ class LoginRequest(BaseModel):
 
     email: str
     password: str
+
+
+class ForgotPasswordRequest(BaseModel):
+    """Request a time-limited password reset code for an email account."""
+
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    """Verify a reset code and replace password with a fresh PBKDF2-SHA256 hash."""
+
+    email: str
+    reset_code: str
+    new_password: str
 
 
 def _hash_password(password: str, salt: str) -> str:
@@ -95,8 +111,8 @@ async def register_user(
     clean_email = payload.email.strip().lower()
     if "@" not in clean_email or len(clean_email) < 5:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
-    if len(payload.password) < 4:
-        raise HTTPException(status_code=400, detail="Password/PIN must be at least 4 characters.")
+    if len(payload.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
     if not payload.display_name.strip():
         raise HTTPException(status_code=400, detail="Display name is required.")
 
@@ -209,6 +225,87 @@ async def login_user(
             "email": clean_email,
         },
     }
+
+
+@router.post("/forgot-password")
+async def request_password_reset(
+    payload: ForgotPasswordRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Generate a 15-minute salted, hashed password reset code without exposing account existence."""
+    clean_email = payload.email.strip().lower()
+    cred = await db.scalar(select(UserCredential).where(UserCredential.email == clean_email))
+    if cred is None:
+        return {
+            "status": "ok",
+            "message": "If an account exists for that email, a reset code has been generated.",
+            "prototype_reset_code": None,
+        }
+
+    raw_code = f"{secrets.randbelow(900000) + 100000}"
+    salt = secrets.token_hex(16)
+    reset_entry = PasswordResetToken(
+        user_id=cred.user_id,
+        code_hash=_hash_password(raw_code, salt),
+        salt=salt,
+        expires_at=datetime.now(UTC) + timedelta(minutes=15),
+    )
+    db.add(reset_entry)
+    await db.commit()
+
+    return {
+        "status": "ok",
+        "message": "6-digit reset code generated (valid for 15 minutes). Connect SMTP later to email this automatically.",
+        "prototype_reset_code": raw_code if settings.environment != "production" else None,
+    }
+
+
+@router.post("/reset-password")
+async def reset_password(
+    payload: ResetPasswordRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Verify a 6-digit reset code and store a fresh salted PBKDF2-SHA256 password hash."""
+    clean_email = payload.email.strip().lower()
+    if len(payload.new_password) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+
+    cred = await db.scalar(select(UserCredential).where(UserCredential.email == clean_email))
+    if cred is None:
+        raise HTTPException(status_code=400, detail="Invalid email or reset code.")
+
+    tokens = list(
+        (
+            await db.scalars(
+                select(PasswordResetToken)
+                .where(
+                    PasswordResetToken.user_id == cred.user_id,
+                    PasswordResetToken.used_at.is_(None),
+                )
+                .order_by(PasswordResetToken.created_at.desc())
+            )
+        ).all()
+    )
+    now = datetime.now(UTC)
+    matched_token: PasswordResetToken | None = None
+    for tok in tokens:
+        expires = tok.expires_at if tok.expires_at.tzinfo else tok.expires_at.replace(tzinfo=UTC)
+        if expires < now:
+            continue
+        if hmac.compare_digest(_hash_password(payload.reset_code.strip(), tok.salt), tok.code_hash):
+            matched_token = tok
+            break
+
+    if matched_token is None:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset code.")
+
+    new_salt = secrets.token_hex(16)
+    cred.salt = new_salt
+    cred.password_hash = _hash_password(payload.new_password, new_salt)
+    matched_token.used_at = now
+    await db.commit()
+    return {"status": "ok", "message": "Password updated cleanly. You can sign in now."}
 
 
 @router.get("/me")

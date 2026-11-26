@@ -2,6 +2,9 @@
 
 import { useRef, useState } from "react";
 import { Mic, MicOff, PhoneCall, Volume2, CheckCircle2, XCircle, HelpCircle, Send } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import type { AppLanguage, DoseEventItem, TodayCareResponse, VoiceTurnResponse } from "@/lib/types";
 
 interface VoiceTabProps {
@@ -163,23 +166,23 @@ export function VoiceTab({
   function renderStatusBadge(status: DoseEventItem["status"]) {
     if (status === "confirmed_intake") {
       return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-3 py-1 text-sm font-semibold text-emerald-800">
+        <Badge variant="success" className="text-sm">
           <CheckCircle2 className="h-4 w-4" /> Confirmed
-        </span>
+        </Badge>
       );
     }
     if (status === "reported_missed") {
       return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-3 py-1 text-sm font-semibold text-rose-800">
+        <Badge variant="destructive" className="text-sm">
           <XCircle className="h-4 w-4" /> Missed
-        </span>
+        </Badge>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-sm font-semibold text-amber-900">
+      <Badge variant="warning" className="text-sm">
         <HelpCircle className="h-4 w-4" />{" "}
         {status === "unconfirmed_intake" ? "Unconfirmed" : "Scheduled"}
-      </span>
+      </Badge>
     );
   }
 
@@ -233,20 +236,22 @@ export function VoiceTab({
           }}
           className="mt-5 flex flex-col gap-2 sm:flex-row"
         >
-          <input
+          <Input
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
             placeholder="Ask or log in Hindi / Hinglish / English..."
-            className="min-h-[48px] w-full min-w-0 flex-1 rounded-2xl border border-slate-300 px-4 text-base text-slate-900 focus:border-teal-600 focus:outline-none"
+            className="min-h-[48px] flex-1 rounded-2xl px-4 text-base"
           />
-          <button
+          <Button
             type="submit"
+            variant="secondary"
+            size="lg"
             disabled={busy || !inputText.trim()}
-            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-slate-900 px-5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
+            className="w-full sm:w-auto"
           >
             <Send className="h-4 w-4" /> Send
-          </button>
+          </Button>
         </form>
 
         {/* 1-Tap Quick Hinglish Voice Demo Scenarios */}

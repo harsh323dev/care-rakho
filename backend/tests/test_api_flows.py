@@ -279,6 +279,47 @@ async def test_open_source_auth_onboarding_and_manual_rx_flow(
     )
     assert login.status_code == 200
 
+    # Forgot password -> salted/hashed 6-digit reset code -> password reset -> old rejected, new works
+    forgot = await api_client.post(
+        "/api/v1/auth/forgot-password",
+        json={"email": "harsh.real@example.com"},
+    )
+    assert forgot.status_code == 200
+    reset_code = forgot.json()["prototype_reset_code"]
+    assert reset_code and len(reset_code) == 6
+
+    reset = await api_client.post(
+        "/api/v1/auth/reset-password",
+        json={
+            "email": "harsh.real@example.com",
+            "reset_code": reset_code,
+            "new_password": "new-strong-password",
+        },
+    )
+    assert reset.status_code == 200
+
+    old_login = await api_client.post(
+        "/api/v1/auth/login",
+        json={"email": "harsh.real@example.com", "password": "my-secret-pin"},
+    )
+    assert old_login.status_code == 401
+
+    new_login = await api_client.post(
+        "/api/v1/auth/login",
+        json={"email": "harsh.real@example.com", "password": "new-strong-password"},
+    )
+    assert new_login.status_code == 200
+
+    reused_reset = await api_client.post(
+        "/api/v1/auth/reset-password",
+        json={
+            "email": "harsh.real@example.com",
+            "reset_code": reset_code,
+            "new_password": "another-password",
+        },
+    )
+    assert reused_reset.status_code == 400
+
     # Authenticated overview isolates real user from Sharma demo profiles
     overview = await api_client.get(
         "/api/v1/family/overview", headers={"Authorization": f"Bearer {token}"}

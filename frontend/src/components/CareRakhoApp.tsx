@@ -6,6 +6,13 @@ import { AuthModal } from "@/components/AuthModal";
 import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
 import { VoiceTab } from "@/components/VoiceTab";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import type {
   AppLanguage,
   CaregiverGrant,
@@ -447,26 +454,30 @@ export function CareRakhoApp() {
                     </option>
                   ))}
                 </select>
-                <button
+                <Button
                   type="button"
+                  variant="secondary"
+                  size="sm"
                   onClick={() => setAuthModalOpen(true)}
-                  className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-bold text-white hover:bg-slate-800 sm:px-3.5 sm:text-sm"
+                  className="min-h-[40px] shrink-0 sm:px-3.5 sm:text-sm"
                 >
-                  <LogIn className="h-4 w-4" /> Sign Up
-                </button>
+                  <LogIn className="h-4 w-4" /> Sign In / Up
+                </Button>
               </div>
             ) : (
               <div className="flex items-center gap-2">
                 <span className="max-w-[140px] truncate rounded-xl bg-teal-50 px-2.5 py-2 text-xs font-bold text-teal-900">
                   {familyOverview?.active_actor?.display_name || actorSlugOrId}
                 </span>
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  size="sm"
                   onClick={handleSignOutToDemo}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 sm:px-3"
+                  className="min-h-[40px]"
                 >
                   <LogOut className="h-4 w-4" /> Demo
-                </button>
+                </Button>
               </div>
             )}
           </div>
@@ -611,13 +622,15 @@ export function CareRakhoApp() {
       />
 
       {/* CareSafe Urgent Symptom Escalation Modal */}
-      {urgentModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-4">
-          <div className="w-full max-w-lg rounded-3xl border-4 border-rose-600 bg-white p-6 shadow-2xl">
-            <div className="flex items-center gap-3 text-rose-700">
-              <AlertOctagon className="h-9 w-9 shrink-0" />
-              <h2 className="text-xl font-extrabold">{urgentModal.title}</h2>
-            </div>
+      <Dialog open={Boolean(urgentModal)} onOpenChange={(open) => !open && setUrgentModal(null)}>
+        {urgentModal && (
+          <DialogContent className="border-4 border-rose-600">
+            <DialogHeader>
+              <div className="flex items-center gap-3 text-rose-700">
+                <AlertOctagon className="h-9 w-9 shrink-0" />
+                <DialogTitle className="text-rose-900">{urgentModal.title}</DialogTitle>
+              </div>
+            </DialogHeader>
             <p className="mt-3 text-lg font-medium text-slate-900">
               {language === "en" ? urgentModal.message_en : urgentModal.message_hi}
             </p>
@@ -631,17 +644,18 @@ export function CareRakhoApp() {
               >
                 <PhoneCall className="h-5 w-5" /> Call 112 / 108
               </a>
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="lg"
                 onClick={() => setUrgentModal(null)}
-                className="min-h-[48px] rounded-2xl border border-slate-300 px-5 font-semibold text-slate-800 hover:bg-slate-100"
               >
                 Close Guidance
-              </button>
+              </Button>
             </div>
-          </div>
-        </div>
-      )}
+          </DialogContent>
+        )}
+      </Dialog>
     </div>
   );
 }
