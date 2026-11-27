@@ -62,8 +62,10 @@ class McpCallRequest(BaseModel):
     arguments: dict[str, Any] = {}
 
 
-async def _send_telegram_reply(chat_id: int | str, text: str, settings: Settings) -> bool:
-    token = settings.telegram_bot_token.strip()
+async def _send_telegram_reply(
+    chat_id: int | str, text: str, settings: Settings, override_token: str | None = None
+) -> bool:
+    token = (override_token or settings.telegram_bot_token).strip()
     if not token:
         return False
     try:
@@ -77,8 +79,10 @@ async def _send_telegram_reply(chat_id: int | str, text: str, settings: Settings
         return False
 
 
-async def _download_telegram_file(file_id: str, settings: Settings) -> tuple[bytes, str] | None:
-    token = settings.telegram_bot_token.strip()
+async def _download_telegram_file(
+    file_id: str, settings: Settings, override_token: str | None = None
+) -> tuple[bytes, str] | None:
+    token = (override_token or settings.telegram_bot_token).strip()
     if not token:
         return None
     try:
@@ -647,13 +651,18 @@ async def dispatch_reminder_or_escalate(
 
 
 @router.post("/channels/telegram/webhook")
+@router.post("/channels/telegram/webhook/{bot_token}")
 async def telegram_webhook(
     request: Request,
+    bot_token: str | None = None,
+    token: str | None = Query(default=None),
     care_profile_id: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Receive real Telegram Bot updates (text, voice notes, Rx photos) and reply via Bot API."""
+    effective_token = (bot_token or token or settings.telegram_bot_token).strip()
+
     update = await request.json()
     msg = update.get("message") or update.get("edited_message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
@@ -667,7 +676,7 @@ async def telegram_webhook(
 
     if msg.get("photo"):
         largest = msg["photo"][-1]
-        downloaded = await _download_telegram_file(largest["file_id"], settings)
+        downloaded = await _download_telegram_file(largest["file_id"], settings, override_token=effective_token)
         if downloaded:
             file_bytes, fname = downloaded
             res = await _ingest_channel_rx_photo(
@@ -681,16 +690,47 @@ async def telegram_webhook(
                 channel="telegram",
                 sender_handle=sender,
             )
-            await _send_telegram_reply(chat_id, f"{res['reply_hi']}\n\n{res['reply_en']}", settings)
+            await _send_telegram_reply(
+                chat_id, f"{res['reply_hi']}\n\n{res['reply_en']}", settings, override_token=effective_token
+            )
             return {"ok": True, **res}
 
     text = str(msg.get("text") or msg.get("caption") or "").strip()
+
+    # Explicit /start handler for fresh Telegram users
+    if text.lower().startswith("/start"):
+        start_msg = (
+            f"Namaste {profile.display_name}! 🙏 Swagatam CareRakho Health Bot par.\n\n"
+            "Aapka account automatically link ho gaya hai! Aap yahan bina kisi app ke apni sehat ka khayal rakh sakte hain:\n"
+            "💊 Dawai ke bare mein poochhein: 'Aaj kaunsi dawai leni hai?' ya 'Abhi khana khalu?'\n"
+            "📸 Apni nayi parchi (prescription) ki photo yahan camera se bhej sakte hain\n"
+            "🔑 Caretaker Web Portal PIN ke liye 'LOGIN' likhkar bhejein\n\n"
+            "Bataiye, aaj main aapki kya madad kar sakta hoon?"
+        )
+        db.add(
+            ChannelEvent(
+                care_profile_id=profile.id,
+                channel="telegram",
+                direction="inbound",
+                message_type="text",
+                sender_handle=sender,
+                inbound_text="/start",
+                intent="telegram_start",
+                response_text=start_msg,
+                escalation_level=0,
+                status="delivered",
+            )
+        )
+        await db.commit()
+        await _send_telegram_reply(chat_id, start_msg, settings, override_token=effective_token)
+        return {"ok": True, "reply": start_msg}
+
     generated_pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, text)
     if generated_pin:
         reply_msg = (
             f"Aapka CareRakho Web Login PIN: 🔑 {generated_pin} (valid for 15 mins).\n\n"
-            "CareRakho website (care-rakho.vercel.app) par 'WhatsApp / Telegram PIN Login' chuniye "
-            "aur ye code daalkar bina password ke turant login karein!"
+            "CareRakho website (care-rakho.vercel.app) par 'Chat PIN ⚡' chuniye "
+            "aur ye code daalkar bina password ke turant dashboard open karein!"
         )
         db.add(
             ChannelEvent(
@@ -707,13 +747,13 @@ async def telegram_webhook(
             )
         )
         await db.commit()
-        await _send_telegram_reply(chat_id, reply_msg, settings)
+        await _send_telegram_reply(chat_id, reply_msg, settings, override_token=effective_token)
         return {"ok": True, "reply": reply_msg, "generated_pin": generated_pin}
 
     audio_bytes: bytes | None = None
     audio_name = "voice.ogg"
     if msg.get("voice"):
-        downloaded = await _download_telegram_file(msg["voice"]["file_id"], settings)
+        downloaded = await _download_telegram_file(msg["voice"]["file_id"], settings, override_token=effective_token)
         if downloaded:
             audio_bytes, audio_name = downloaded
 
@@ -748,7 +788,7 @@ async def telegram_webhook(
         )
     )
     await db.commit()
-    await _send_telegram_reply(chat_id, reply_msg, settings)
+    await _send_telegram_reply(chat_id, reply_msg, settings, override_token=effective_token)
     return {"ok": True, "reply": reply_msg}
 
 
@@ -765,14 +805,67 @@ async def whatsapp_verify_webhook(
     raise HTTPException(status_code=403, detail="Invalid WhatsApp verify token.")
 
 
-@router.post("/channels/whatsapp/webhook")
+@router.post("/channels/whatsapp/webhook", response_model=None)
 async def whatsapp_inbound_webhook(
     request: Request,
     care_profile_id: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
-) -> dict[str, object]:
-    """Receive Meta WhatsApp Cloud API messages and deliver CareRakho answers back."""
+):
+    """Receive WhatsApp messages from either Meta WhatsApp Cloud API (JSON) or Twilio WhatsApp Sandbox (Form)."""
+    content_type = request.headers.get("content-type", "").lower()
+
+    # 1. Twilio WhatsApp Sandbox support (x-www-form-urlencoded)
+    if "form" in content_type:
+        form_data = await request.form()
+        from_raw = str(form_data.get("From") or "")
+        from_num = from_raw.replace("whatsapp:", "").strip() or "whatsapp-user"
+        body_text = str(form_data.get("Body") or "").strip()
+        if not body_text:
+            body_text = "Aaj kaunsi dawai leni hai?"
+
+        profile, owner_id, is_new = await _resolve_channel_user_and_profile(
+            db, "whatsapp", from_num, care_profile_id
+        )
+
+        generated_pin = _maybe_generate_channel_pin(db, owner_id, "whatsapp", from_num, body_text)
+        if generated_pin:
+            reply_msg = (
+                f"Aapka CareRakho Web Login PIN: 🔑 {generated_pin} (valid for 15 mins).\n\n"
+                "CareRakho website (care-rakho.vercel.app) par 'WhatsApp / Telegram PIN Login' chuniye "
+                "aur ye code daalkar bina password ke turant dashboard open karein!"
+            )
+        else:
+            voice_res = await execute_voice_turn(
+                db=db,
+                settings=settings,
+                care_profile_id=profile.id,
+                actor_user_id=owner_id,
+                transcript=body_text,
+            )
+            reply_msg = f"{voice_res.get('reply_hi', '')}\n\n{voice_res.get('reply_en', '')}".strip()
+            if is_new:
+                reply_msg = f"Namaste! 🙏 Swagatam CareRakho mein. Aapka WhatsApp account link ho gaya hai.\n\n{reply_msg}"
+
+        db.add(
+            ChannelEvent(
+                care_profile_id=profile.id,
+                channel="whatsapp",
+                direction="inbound",
+                message_type="text",
+                sender_handle=from_num,
+                inbound_text=body_text,
+                intent="twilio_whatsapp",
+                response_text=reply_msg,
+                escalation_level=0,
+                status="delivered",
+            )
+        )
+        await db.commit()
+        twiml_reply = f'<?xml version="1.0" encoding="UTF-8"?><Response><Message>{reply_msg}</Message></Response>'
+        return Response(content=twiml_reply, media_type="application/xml")
+
+    # 2. Meta WhatsApp Cloud API (JSON payload)
     payload = await request.json()
     entries = payload.get("entry") or []
     for entry in entries:

@@ -13,9 +13,6 @@ import {
   Volume2,
   XCircle,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import type { AppLanguage, DoseEventItem, TodayCareResponse, VoiceTurnResponse } from "@/lib/types";
 
 interface VoiceTabProps {
@@ -177,23 +174,23 @@ export function VoiceTab({
   function renderStatusBadge(status: DoseEventItem["status"]) {
     if (status === "confirmed_intake") {
       return (
-        <Badge variant="success" className="text-xs font-bold">
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800">
           <CheckCircle2 className="h-3.5 w-3.5" /> Confirmed ✓
-        </Badge>
+        </span>
       );
     }
     if (status === "reported_missed") {
       return (
-        <Badge variant="destructive" className="text-xs font-bold">
+        <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-3 py-1 text-xs font-bold text-rose-800">
           <XCircle className="h-3.5 w-3.5" /> Missed
-        </Badge>
+        </span>
       );
     }
     return (
-      <Badge variant="warning" className="text-xs font-bold">
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-900">
         <HelpCircle className="h-3.5 w-3.5" />{" "}
         {status === "unconfirmed_intake" ? "Unconfirmed" : "Scheduled"}
-      </Badge>
+      </span>
     );
   }
 
@@ -255,21 +252,20 @@ export function VoiceTab({
           }}
           className="mt-6 flex flex-col gap-2 sm:flex-row"
         >
-          <Input
+          <input
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
             placeholder="Type or ask in Hindi / Hinglish / English (e.g. Aaj kaunsi dawai leni hai?)..."
-            className="min-h-[48px] flex-1 rounded-2xl bg-white px-4 text-sm font-medium shadow-2xs"
+            className="flex min-h-[48px] w-full min-w-0 flex-1 rounded-2xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-900 placeholder:text-slate-400 shadow-2xs focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
           />
-          <Button
+          <button
             type="submit"
-            size="lg"
             disabled={busy || !inputText.trim()}
-            className="w-full bg-teal-700 text-sm font-bold shadow-xs hover:bg-teal-800 sm:w-auto"
+            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 whitespace-nowrap rounded-2xl bg-teal-700 px-5 py-2.5 text-sm font-bold text-white shadow-xs transition hover:bg-teal-800 disabled:pointer-events-none disabled:opacity-50 active:scale-[0.99] sm:w-auto"
           >
             <Send className="h-4 w-4" /> Send Query
-          </Button>
+          </button>
         </form>
 
         {/* 1-Tap Quick Hinglish Voice Demo Scenarios */}
@@ -352,10 +348,10 @@ export function VoiceTab({
               </p>
             </div>
           </div>
-          <Badge variant="outline" className="text-xs font-bold">
+          <span className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-transparent px-3 py-1 text-xs font-bold text-slate-700">
             {todayData?.doses.filter((d) => d.status === "confirmed_intake").length ?? 0}/
             {todayData?.doses.length ?? 0} Confirmed
-          </Badge>
+          </span>
         </div>
 
         {todayData?.active_regimens.some(

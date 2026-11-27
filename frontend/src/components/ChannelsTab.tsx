@@ -16,10 +16,6 @@ import {
   Volume2,
   Wifi,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import type { AppLanguage, ChannelEventItem, SystemStatus } from "@/lib/types";
 
 interface ChannelsTabProps {
@@ -272,35 +268,49 @@ export function ChannelsTab({
   return (
     <div className="space-y-6">
       {/* Overview & Live Mode Banner */}
-      <Card className="border-teal-200/80 bg-gradient-to-r from-teal-500/10 via-emerald-500/5 to-teal-500/10 shadow-sm">
-        <CardHeader>
+      <section className="rounded-3xl border border-teal-200/80 bg-gradient-to-r from-teal-500/10 via-emerald-500/5 to-teal-500/10 p-5 shadow-sm sm:p-6">
+        <div className="flex flex-col space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-teal-700 text-white shadow-md shadow-teal-700/20">
                 <Bot className="h-6 w-6" />
               </div>
               <div>
-                <CardTitle className="text-xl font-extrabold text-slate-900">
+                <h2 className="text-xl font-extrabold tracking-tight text-slate-900">
                   Omnichannel WhatsApp, Telegram & Auto-Call Hub
-                </CardTitle>
-                <CardDescription className="text-xs text-slate-600">
+                </h2>
+                <p className="text-xs text-slate-600">
                   Zero learning curve for elders. Everything runs directly from chat apps without downloading anything.
-                </CardDescription>
+                </p>
               </div>
             </div>
 
             <div className="flex flex-wrap gap-1.5">
-              <Badge variant={channelsMeta?.whatsapp_live ? "success" : "secondary"}>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-bold ${
+                  channelsMeta?.whatsapp_live
+                    ? "bg-emerald-100 text-emerald-800"
+                    : "bg-slate-100 text-slate-700"
+                }`}
+              >
                 WhatsApp: {channelsMeta?.whatsapp_live ? "Live Cloud API" : "Sim + Webhook Ready"}
-              </Badge>
-              <Badge variant={channelsMeta?.telegram_live ? "success" : "secondary"}>
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-bold ${
+                  channelsMeta?.telegram_live
+                    ? "bg-emerald-100 text-emerald-800"
+                    : "bg-slate-100 text-slate-700"
+                }`}
+              >
                 Telegram: {channelsMeta?.telegram_live ? "Live Bot API" : "Sim + Webhook Ready"}
-              </Badge>
-              <Badge variant="default">Auto-Call: Active</Badge>
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full bg-teal-100 px-3 py-1 text-xs font-bold text-teal-900">
+                Auto-Call: Active
+              </span>
             </div>
           </div>
-        </CardHeader>
-      </Card>
+        </div>
+      </section>
 
       {/* Main Grid: Interactive Smartphone Mockup + Escalation Controls */}
       <div className="grid gap-6 lg:grid-cols-12">
@@ -452,7 +462,7 @@ export function ChannelsTab({
                     />
                   </label>
 
-                  <Input
+                  <input
                     type="text"
                     value={messageText}
                     onChange={(e) => setMessageText(e.target.value)}
@@ -461,7 +471,7 @@ export function ChannelsTab({
                         ? "Message or query on WhatsApp..."
                         : "Message or query on Telegram..."
                     }
-                    className="h-9 flex-1 rounded-full bg-white text-xs text-slate-900"
+                    className="flex h-9 min-h-0 w-full min-w-0 flex-1 rounded-full border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
                   />
 
                   <button
@@ -555,81 +565,71 @@ export function ChannelsTab({
         {/* Right Column: Omnichannel Controls & Escalation Triggers (5 cols) */}
         <div className="space-y-4 lg:col-span-5">
           {/* 1. Fast Chat-First Onboarding & PIN Testing */}
-          <Card className="border-teal-200/80 bg-white p-4 shadow-sm">
+          <section className="rounded-3xl border border-teal-200/80 bg-white p-4 shadow-sm">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-teal-800">
                 1-Tap Fast Test Scenarios
               </span>
-              <Badge variant="outline" className="text-[10px]">
+              <span className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-transparent px-2.5 py-0.5 text-[10px] font-bold text-slate-700">
                 Zero-Key Sim
-              </Badge>
+              </span>
             </div>
             <p className="mt-1 text-xs text-slate-600">
               Test how new patients register, query meds, and log in directly over WhatsApp/Telegram:
             </p>
 
             <div className="mt-3 flex flex-wrap gap-2">
-              <Button
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() =>
                   handleSendText("Namaste, mera naya account create karo aur dawai batao")
                 }
-                className="text-xs font-bold text-teal-900 border-teal-300 bg-teal-50 hover:bg-teal-100"
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-teal-300 bg-teal-50 px-3 text-xs font-bold text-teal-900 transition hover:bg-teal-100 disabled:pointer-events-none disabled:opacity-50"
               >
                 <Sparkles className="h-3.5 w-3.5" /> 1. Auto-Register User
-              </Button>
+              </button>
 
-              <Button
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() => handleSendText("LOGIN CODE")}
-                className="text-xs font-bold text-emerald-900 border-emerald-300 bg-emerald-50 hover:bg-emerald-100"
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 text-xs font-bold text-emerald-900 transition hover:bg-emerald-100 disabled:pointer-events-none disabled:opacity-50"
               >
                 🔑 2. Request Web PIN
-              </Button>
+              </button>
 
-              <Button
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() => handleSendText("Aaj kaunsi dawai leni hai?")}
-                className="text-xs text-slate-800"
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 transition hover:bg-slate-100 disabled:pointer-events-none disabled:opacity-50"
               >
                 💊 &ldquo;Aaj kaunsi dawai?&rdquo;
-              </Button>
+              </button>
 
-              <Button
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() => handleSendText("Abhi khana khalu?")}
-                className="text-xs text-slate-800"
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 transition hover:bg-slate-100 disabled:pointer-events-none disabled:opacity-50"
               >
                 🍲 &ldquo;Abhi khana khalu?&rdquo;
-              </Button>
+              </button>
 
-              <Button
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() => handleSendText("Haan subah ki dawai le li")}
-                className="text-xs text-slate-800"
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 transition hover:bg-slate-100 disabled:pointer-events-none disabled:opacity-50"
               >
                 ✓ &ldquo;Haan, le li&rdquo;
-              </Button>
+              </button>
             </div>
-          </Card>
+          </section>
 
           {/* 2. Automated Reminder & Voice Call Escalation Workflow */}
-          <Card className="border-amber-200/80 bg-gradient-to-br from-amber-50/60 to-white p-4 shadow-sm">
+          <section className="rounded-3xl border border-amber-200/80 bg-gradient-to-br from-amber-50/60 to-white p-4 shadow-sm">
             <div className="flex items-center gap-2 text-amber-950">
               <PhoneForwarded className="h-5 w-5 text-amber-700" />
               <h3 className="text-sm font-bold">2-Stage Dose Reminder & Escalation</h3>
@@ -640,29 +640,25 @@ export function ChannelsTab({
             </p>
 
             <div className="mt-3 flex flex-col gap-2 sm:flex-row">
-              <Button
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() => triggerReminderOrEscalate(false)}
-                className="flex-1 border-amber-300 text-amber-900 hover:bg-amber-100 text-xs font-bold"
+                className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold text-amber-900 transition hover:bg-amber-100 disabled:pointer-events-none disabled:opacity-50"
               >
                 Step 1: Send {channel} Reminder
-              </Button>
+              </button>
 
-              <Button
+              <button
                 type="button"
-                variant="destructive"
-                size="sm"
                 disabled={busy}
                 onClick={() => triggerReminderOrEscalate(true)}
-                className="flex-1 bg-rose-600 hover:bg-rose-700 text-xs font-bold"
+                className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 text-xs font-bold text-white shadow-sm transition hover:bg-rose-700 disabled:pointer-events-none disabled:opacity-50"
               >
                 <PhoneCall className="h-3.5 w-3.5" /> Step 2: Simulate Call Escalation
-              </Button>
+              </button>
             </div>
-          </Card>
+          </section>
 
           {/* 3. Caretaker Sync Notice */}
           <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
@@ -678,48 +674,50 @@ export function ChannelsTab({
       </div>
 
       {/* Caretaker Cross-Channel Sync History */}
-      <Card>
-        <CardHeader>
+      <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+        <div className="flex flex-col space-y-1">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <ShieldAlert className="h-5 w-5 text-teal-700" />
-              <CardTitle className="text-lg">
+              <h2 className="text-lg font-bold tracking-tight text-slate-900">
                 Caretaker Live Channel Log — {patientName}
-              </CardTitle>
+              </h2>
             </div>
             <span className="text-xs font-semibold text-slate-500">
               {channelEvents.length} events logged
             </span>
           </div>
-          <CardDescription>
+          <p className="text-sm text-slate-600">
             Every WhatsApp message, Telegram voice note, Rx upload, and automated phone call synced here in real-time.
-          </CardDescription>
-        </CardHeader>
+          </p>
+        </div>
 
-        <div className="p-4 pt-0 space-y-2.5">
+        <div className="mt-4 space-y-2.5">
           {channelEvents.map((ev) => (
             <div
               key={ev.id}
-              className="flex flex-col justify-between gap-2 rounded-2xl border border-slate-200/80 bg-white p-3.5 text-sm shadow-2xs hover:shadow-xs transition"
+              className="flex flex-col justify-between gap-2 rounded-2xl border border-slate-200/80 bg-white p-3.5 text-sm shadow-2xs transition hover:shadow-xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge
-                    variant={
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-bold ${
                       ev.channel === "voice_call"
-                        ? "destructive"
+                        ? "bg-rose-100 text-rose-800"
                         : ev.channel === "whatsapp"
-                          ? "success"
-                          : "default"
-                    }
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-teal-100 text-teal-900"
+                    }`}
                   >
                     {ev.channel.replace("_", " ")}
-                  </Badge>
-                  <Badge variant="secondary" className="capitalize">
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1 text-xs font-bold capitalize text-slate-700">
                     {ev.message_type.replace("_", " ")}
-                  </Badge>
+                  </span>
                   {ev.escalation_level >= 2 && (
-                    <Badge variant="warning">Auto-Call Escalated 📞</Badge>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-900">
+                      Auto-Call Escalated 📞
+                    </span>
                   )}
                 </div>
                 <span className="text-xs text-slate-400">
@@ -751,7 +749,7 @@ export function ChannelsTab({
             </div>
           )}
         </div>
-      </Card>
+      </section>
     </div>
   );
 }

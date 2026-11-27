@@ -6,15 +6,8 @@ import { AuthModal } from "@/components/AuthModal";
 import { ChannelsTab } from "@/components/ChannelsTab";
 import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
+import { Modal } from "@/components/Modal";
 import { VoiceTab } from "@/components/VoiceTab";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import type {
   AppLanguage,
   CaregiverGrant,
@@ -522,38 +515,33 @@ export function CareRakhoApp() {
                     </option>
                   ))}
                 </select>
-                <Button
+                <button
                   type="button"
-                  size="sm"
                   onClick={() => setAuthModalOpen(true)}
-                  className="min-h-[40px] shrink-0 bg-teal-700 text-xs font-bold text-white shadow-xs hover:bg-teal-800 sm:px-3.5 sm:text-sm"
+                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-teal-700 px-3 text-xs font-bold text-white shadow-xs transition hover:bg-teal-800 sm:px-3.5 sm:text-sm"
                 >
                   <LogIn className="h-4 w-4" /> Sign In / Up
-                </Button>
+                </button>
               </div>
             ) : (
               <div className="flex items-center gap-2">
-                <Button
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
                   onClick={() => setProfileMenuOpen(true)}
-                  className="min-h-[40px] max-w-[160px] bg-teal-50 text-teal-900 hover:bg-teal-100 border-teal-200 font-bold"
+                  className="inline-flex min-h-[40px] max-w-[160px] items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-bold text-teal-900 transition hover:bg-teal-100"
                 >
                   <Users className="h-4 w-4 shrink-0" />
                   <span className="truncate">
                     {familyOverview?.active_actor?.display_name || actorSlugOrId}
                   </span>
-                </Button>
-                <Button
+                </button>
+                <button
                   type="button"
-                  variant="destructive"
-                  size="sm"
                   onClick={handleSignOutToDemo}
-                  className="min-h-[40px] shrink-0 font-bold"
+                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-rose-600 px-3 text-xs font-bold text-white shadow-sm transition hover:bg-rose-700"
                 >
                   <LogOut className="h-4 w-4" /> Log Out
-                </Button>
+                </button>
               </div>
             )}
           </div>
@@ -802,48 +790,45 @@ export function CareRakhoApp() {
       </nav>
 
       {/* Account Profile Menu Dialog */}
-      <Dialog open={profileMenuOpen} onOpenChange={setProfileMenuOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{familyOverview?.active_actor?.display_name || "Your Profile"}</DialogTitle>
-            <DialogDescription>
-              Handle: @{familyOverview?.active_actor?.slug || actorSlugOrId} • Signed-in Account
-            </DialogDescription>
-          </DialogHeader>
-          <div className="mt-4 space-y-2">
-            <Button
-              type="button"
-              variant="outline"
-              className="w-full justify-start"
-              onClick={() => {
-                setProfileMenuOpen(false);
-                setActiveTab("family");
-              }}
-            >
-              <Users className="h-4 w-4" /> Manage Family Members & Allergies
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              className="w-full justify-start"
-              onClick={() => {
-                setProfileMenuOpen(false);
-                setActiveTab("channels");
-              }}
-            >
-              <Bot className="h-4 w-4" /> Open WhatsApp / Telegram & Call Hub
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              className="w-full"
-              onClick={handleSignOutToDemo}
-            >
-              <LogOut className="h-4 w-4" /> Log Out to Demo Mode
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <Modal open={profileMenuOpen} onClose={() => setProfileMenuOpen(false)}>
+        <div className="flex flex-col space-y-1.5 pr-8">
+          <h2 className="text-xl font-extrabold tracking-tight text-slate-900">
+            {familyOverview?.active_actor?.display_name || "Your Profile"}
+          </h2>
+          <p className="text-xs text-slate-600">
+            Handle: @{familyOverview?.active_actor?.slug || actorSlugOrId} • Signed-in Account
+          </p>
+        </div>
+        <div className="mt-4 space-y-2">
+          <button
+            type="button"
+            className="inline-flex min-h-[44px] w-full items-center justify-start gap-2 rounded-2xl border border-slate-300 bg-white px-4 py-2 text-sm font-bold text-slate-800 transition hover:bg-slate-100"
+            onClick={() => {
+              setProfileMenuOpen(false);
+              setActiveTab("family");
+            }}
+          >
+            <Users className="h-4 w-4" /> Manage Family Members & Allergies
+          </button>
+          <button
+            type="button"
+            className="inline-flex min-h-[44px] w-full items-center justify-start gap-2 rounded-2xl border border-slate-300 bg-white px-4 py-2 text-sm font-bold text-slate-800 transition hover:bg-slate-100"
+            onClick={() => {
+              setProfileMenuOpen(false);
+              setActiveTab("channels");
+            }}
+          >
+            <Bot className="h-4 w-4" /> Open WhatsApp / Telegram & Call Hub
+          </button>
+          <button
+            type="button"
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl bg-rose-600 px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:bg-rose-700"
+            onClick={handleSignOutToDemo}
+          >
+            <LogOut className="h-4 w-4" /> Log Out to Demo Mode
+          </button>
+        </div>
+      </Modal>
 
       <AuthModal
         open={authModalOpen}
@@ -853,15 +838,19 @@ export function CareRakhoApp() {
       />
 
       {/* CareSafe Urgent Symptom Escalation Modal */}
-      <Dialog open={Boolean(urgentModal)} onOpenChange={(open) => !open && setUrgentModal(null)}>
+      <Modal
+        open={Boolean(urgentModal)}
+        onClose={() => setUrgentModal(null)}
+        className="border-4 border-rose-600"
+      >
         {urgentModal && (
-          <DialogContent className="border-4 border-rose-600">
-            <DialogHeader>
-              <div className="flex items-center gap-3 text-rose-700">
-                <AlertOctagon className="h-9 w-9 shrink-0" />
-                <DialogTitle className="text-rose-900">{urgentModal.title}</DialogTitle>
-              </div>
-            </DialogHeader>
+          <>
+            <div className="flex items-center gap-3 pr-8 text-rose-700">
+              <AlertOctagon className="h-9 w-9 shrink-0" />
+              <h2 className="text-xl font-extrabold tracking-tight text-rose-900">
+                {urgentModal.title}
+              </h2>
+            </div>
             <p className="mt-3 text-lg font-medium text-slate-900">
               {language === "en" ? urgentModal.message_en : urgentModal.message_hi}
             </p>
@@ -875,18 +864,17 @@ export function CareRakhoApp() {
               >
                 <PhoneCall className="h-5 w-5" /> Call 112 / 108
               </a>
-              <Button
+              <button
                 type="button"
-                variant="outline"
-                size="lg"
                 onClick={() => setUrgentModal(null)}
+                className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl border border-slate-300 bg-white px-5 py-2.5 text-base font-bold text-slate-800 transition hover:bg-slate-100"
               >
                 Close Guidance
-              </Button>
+              </button>
             </div>
-          </DialogContent>
+          </>
         )}
-      </Dialog>
+      </Modal>
     </div>
   );
 }
