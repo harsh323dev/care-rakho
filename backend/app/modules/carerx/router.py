@@ -7,13 +7,14 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.db.models import (
+    AppSetting,
     CareCircleMembership,
     Document,
     DoseEvent,
@@ -44,6 +45,44 @@ SLOT_TIME_DEFAULTS = {
     "sos": "As Needed",
 }
 
+SLOT_HHMM_DEFAULTS = {
+    "morning": "08:00",
+    "afternoon": "13:30",
+    "night": "21:00",
+}
+
+
+def _format_reminder_label(raw_hhmm: str | None, slot: str) -> str:
+    """Convert 24h HH:MM time (or existing AM/PM label) into a display reminder label."""
+    if slot == "sos":
+        return "As Needed"
+    clean = (raw_hhmm or "").strip()
+    if len(clean) == 5 and clean[2] == ":":
+        try:
+            hh, mm = int(clean[:2]), int(clean[3:])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                suffix = "AM" if hh < 12 else "PM"
+                h12 = hh % 12 or 12
+                return f"{h12:02d}:{mm:02d} {suffix}"
+        except ValueError:
+            pass
+    return SLOT_TIME_DEFAULTS.get(slot, "09:00 AM")
+
+
+async def _save_regimen_time_setting(db: AsyncSession, regimen_id: str, hhmm: str | None) -> None:
+    key = f"regimen_time:{regimen_id}"
+    clean = (hhmm or "").strip()
+    existing = await db.get(AppSetting, key)
+    if not clean:
+        if existing is not None:
+            await db.delete(existing)
+        return
+    if existing is None:
+        db.add(AppSetting(key=key, value=clean, updated_at=datetime.now(UTC)))
+    else:
+        existing.value = clean
+        existing.updated_at = datetime.now(UTC)
+
 
 class RegimenEditInput(BaseModel):
     """Confirmed or edited regimen values submitted during human verification."""
@@ -55,8 +94,22 @@ class RegimenEditInput(BaseModel):
     schedule_slots: list[str]
     timing_instruction: str = "After food"
     duration_days: int | None = None
+    reminder_time: str | None = None
     include: bool = True
     confirmed_accurate: bool = True
+
+
+class UpdateRegimenRequest(BaseModel):
+    """Update an existing medicine's details, schedule slots, or custom reminder time."""
+
+    actor_user_id: str
+    brand_name: str
+    strength: str = ""
+    course_type: str = "fixed_duration"
+    schedule_slots: list[str] = ["morning"]
+    timing_instruction: str = "After food"
+    duration_days: int | None = None
+    reminder_time: str | None = None
 
 
 class VerifyPrescriptionRequest(BaseModel):
@@ -85,6 +138,7 @@ class ManualRegimenInput(BaseModel):
     schedule_slots: list[str] = ["morning"]
     timing_instruction: str = "After food"
     duration_days: int | None = 5
+    reminder_time: str | None = None
 
 
 class ManualPrescriptionRequest(BaseModel):
@@ -156,6 +210,23 @@ async def list_prescriptions(
         if r.is_active
     ]
 
+    reg_ids = [r.id for r in all_regimens]
+    reminder_map: dict[str, str] = {}
+    if reg_ids:
+        setting_rows = list(
+            (
+                await db.scalars(
+                    select(AppSetting).where(
+                        AppSetting.key.in_([f"regimen_time:{rid}" for rid in reg_ids])
+                    )
+                )
+            ).all()
+        )
+        for row in setting_rows:
+            rid = row.key.removeprefix("regimen_time:")
+            if row.value:
+                reminder_map[rid] = row.value
+
     regimens_by_rx: dict[str, list[MedicationRegimen]] = {}
     for r in all_regimens:
         regimens_by_rx.setdefault(r.prescription_id, []).append(r)
@@ -212,6 +283,13 @@ async def list_prescriptions(
                         "schedule_slots": r.schedule_slots_json,
                         "timing_instruction": r.timing_instruction,
                         "duration_days": r.duration_days,
+                        "reminder_time": reminder_map.get(
+                            r.id,
+                            SLOT_HHMM_DEFAULTS.get(
+                                (r.schedule_slots_json[0] if r.schedule_slots_json else "morning"),
+                                "08:00",
+                            ),
+                        ),
                         "calculated_total_units": r.calculated_total_units,
                         "confidence_status": r.confidence_status,
                         "uncertain_fields": r.uncertain_fields_json,
@@ -512,9 +590,20 @@ async def create_manual_prescription(
         clinic_name=payload.clinic_name.strip() or "Manual Entry",
         clinic_phone=payload.clinic_phone.strip(),
         extraction_source="manual_entry",
-        notes="Entered manually. Review CareSafe checks and click Verify & Activate.",
+        notes="Entered manually. Review safety checks and click Verify & Activate.",
         drafts=drafts,
     )
+    created_regs = list(
+        (
+            await db.scalars(
+                select(MedicationRegimen).where(MedicationRegimen.prescription_id == rx.id)
+            )
+        ).all()
+    )
+    for item, reg in zip(payload.regimens, created_regs, strict=False):
+        if item.reminder_time:
+            await _save_regimen_time_setting(db, reg.id, item.reminder_time)
+    await db.commit()
     return {"prescription_id": rx.id, "reference_code": rx.reference_code}
 
 
@@ -636,6 +725,21 @@ async def verify_prescription(
             )
         ).all()
     )
+    old_times: dict[str, str] = {}
+    if existing_rx_regs:
+        old_rows = list(
+            (
+                await db.scalars(
+                    select(AppSetting).where(
+                        AppSetting.key.in_([f"regimen_time:{r.id}" for r in existing_rx_regs])
+                    )
+                )
+            ).all()
+        )
+        for row in old_rows:
+            old_times[row.key.removeprefix("regimen_time:")] = row.value
+            await db.delete(row)
+
     for old_reg in existing_rx_regs:
         await db.delete(old_reg)
     await db.flush()
@@ -656,6 +760,9 @@ async def verify_prescription(
     for idx, item in enumerate(selected_items):
         salts, purpose_en, purpose_hi, jan_note = enriched_map[idx]
         qty = calculate_course_quantity(item.course_type, item.schedule_slots, item.duration_days)
+        chosen_time = item.reminder_time or (
+            old_times.get(item.regimen_id) if item.regimen_id else None
+        )
         reg = MedicationRegimen(
             prescription_id=rx.id,
             care_profile_id=rx.care_profile_id,
@@ -677,6 +784,8 @@ async def verify_prescription(
         )
         db.add(reg)
         await db.flush()
+        if chosen_time:
+            await _save_regimen_time_setting(db, reg.id, chosen_time)
 
         for slot in item.schedule_slots:
             if slot == "sos":
@@ -687,7 +796,7 @@ async def verify_prescription(
                     care_profile_id=rx.care_profile_id,
                     scheduled_date=today,
                     slot_label=slot,
-                    scheduled_time_label=SLOT_TIME_DEFAULTS.get(slot, "09:00 AM"),
+                    scheduled_time_label=_format_reminder_label(chosen_time, slot),
                     status="scheduled",
                     confirmation_source="system_schedule",
                 )
@@ -744,3 +853,223 @@ async def verify_prescription(
             for f in findings
         ],
     }
+
+
+@router.patch("/regimens/{regimen_id}")
+async def update_regimen(
+    regimen_id: str,
+    payload: UpdateRegimenRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Edit any medicine's details, schedule slots, or reminder time (pending or active)."""
+    reg = await db.get(MedicationRegimen, regimen_id)
+    if reg is None:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+
+    await assert_profile_access(
+        db, payload.actor_user_id, reg.care_profile_id, required_permission="can_verify_rx"
+    )
+
+    clean_brand = payload.brand_name.strip()
+    if not clean_brand:
+        raise HTTPException(status_code=400, detail="Medicine name cannot be empty.")
+
+    course_type = (
+        payload.course_type
+        if payload.course_type in {"fixed_duration", "ongoing", "as_needed_sos"}
+        else reg.course_type
+    )
+    slots = (
+        ["sos"]
+        if course_type == "as_needed_sos"
+        else [s for s in payload.schedule_slots if s in {"morning", "afternoon", "night"}]
+    )
+    if not slots:
+        slots = ["morning"] if course_type != "as_needed_sos" else ["sos"]
+
+    duration_days = payload.duration_days if course_type == "fixed_duration" else None
+    if course_type == "fixed_duration" and (duration_days is None or duration_days < 1):
+        raise HTTPException(status_code=422, detail="Duration days must be at least 1.")
+
+    hit = normalize_medicine(clean_brand)
+    salts = list(hit.salts) if hit else [clean_brand.lower()]
+
+    if reg.is_active:
+        allergies = list(
+            (
+                await db.scalars(
+                    select(PatientAllergy).where(PatientAllergy.care_profile_id == reg.care_profile_id)
+                )
+            ).all()
+        )
+        safety_findings = evaluate_prescription_safety(
+            [RegimenSafetyInput(brand_name=clean_brand, salts=tuple(salts))],
+            [],
+            [a.normalized_salt for a in allergies],
+        )
+        allergy_hits = [f for f in safety_findings if f.alert_type == "allergy"]
+        if allergy_hits:
+            raise HTTPException(
+                status_code=422,
+                detail=allergy_hits[0].message_en,
+            )
+
+    reg.brand_name = hit.canonical_brand if hit else clean_brand
+    reg.normalized_salts_json = salts
+    reg.strength = payload.strength.strip()
+    reg.purpose_en = hit.purpose_en if hit else reg.purpose_en
+    reg.purpose_hi = hit.purpose_hi if hit else reg.purpose_hi
+    reg.jan_aushadhi_note = hit.jan_aushadhi_note if hit else reg.jan_aushadhi_note
+    reg.course_type = course_type
+    reg.schedule_slots_json = slots
+    reg.timing_instruction = payload.timing_instruction.strip() or "After food"
+    reg.duration_days = duration_days
+    qty = calculate_course_quantity(course_type, slots, duration_days)
+    reg.calculated_total_units = qty
+    reg.remaining_units = qty
+    reg.confidence_status = "high"
+    reg.uncertain_fields_json = []
+
+    if payload.reminder_time is not None:
+        await _save_regimen_time_setting(db, reg.id, payload.reminder_time)
+    else:
+        existing_time = await db.get(AppSetting, f"regimen_time:{reg.id}")
+        if existing_time is not None:
+            payload.reminder_time = existing_time.value
+
+    if reg.is_active:
+        today = date.today()
+        today_doses = list(
+            (
+                await db.scalars(
+                    select(DoseEvent).where(
+                        DoseEvent.regimen_id == reg.id,
+                        DoseEvent.scheduled_date == today,
+                    )
+                )
+            ).all()
+        )
+        by_slot = {d.slot_label: d for d in today_doses}
+        active_slots = [s for s in slots if s != "sos"]
+        for d in today_doses:
+            if d.slot_label not in active_slots and d.status == "scheduled":
+                await db.delete(d)
+        for slot in active_slots:
+            new_label = _format_reminder_label(payload.reminder_time, slot)
+            if slot in by_slot:
+                by_slot[slot].scheduled_time_label = new_label
+            else:
+                db.add(
+                    DoseEvent(
+                        regimen_id=reg.id,
+                        care_profile_id=reg.care_profile_id,
+                        scheduled_date=today,
+                        slot_label=slot,
+                        scheduled_time_label=new_label,
+                        status="scheduled",
+                        confirmation_source="system_schedule",
+                    )
+                )
+
+    await record_audit_log(
+        db,
+        actor_user_id=payload.actor_user_id,
+        care_profile_id=reg.care_profile_id,
+        action="regimen_updated",
+        resource_type="medication_regimen",
+        resource_id=reg.id,
+        details={"brand_name": reg.brand_name, "slots": slots},
+    )
+    await db.commit()
+    return {"id": reg.id, "brand_name": reg.brand_name, "schedule_slots": slots}
+
+
+@router.delete("/regimens/{regimen_id}")
+async def delete_regimen(
+    regimen_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Delete a medicine and its scheduled doses from the profile."""
+    reg = await db.get(MedicationRegimen, regimen_id)
+    if reg is None:
+        raise HTTPException(status_code=404, detail="Medicine not found.")
+
+    await assert_profile_access(
+        db, actor_user_id, reg.care_profile_id, required_permission="can_verify_rx"
+    )
+
+    rx_id = reg.prescription_id
+    profile_id = reg.care_profile_id
+    brand = reg.brand_name
+
+    await db.execute(delete(DoseEvent).where(DoseEvent.regimen_id == reg.id))
+    time_setting = await db.get(AppSetting, f"regimen_time:{reg.id}")
+    if time_setting is not None:
+        await db.delete(time_setting)
+    await db.delete(reg)
+    await db.flush()
+
+    remaining = await db.scalar(
+        select(MedicationRegimen.id).where(MedicationRegimen.prescription_id == rx_id)
+    )
+    if remaining is None:
+        parent_rx = await db.get(Prescription, rx_id)
+        if parent_rx is not None and parent_rx.document_id is None:
+            await db.delete(parent_rx)
+
+    await record_audit_log(
+        db,
+        actor_user_id=actor_user_id,
+        care_profile_id=profile_id,
+        action="regimen_deleted",
+        resource_type="medication_regimen",
+        resource_id=regimen_id,
+        details={"brand_name": brand},
+    )
+    await db.commit()
+    return {"deleted": True, "regimen_id": regimen_id}
+
+
+@router.delete("/prescriptions/{prescription_id}")
+async def delete_prescription(
+    prescription_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Delete an entire prescription and its scheduled medicines/doses."""
+    rx = await db.get(Prescription, prescription_id)
+    if rx is None:
+        raise HTTPException(status_code=404, detail="Prescription not found.")
+
+    await assert_profile_access(
+        db, actor_user_id, rx.care_profile_id, required_permission="can_verify_rx"
+    )
+
+    rx_regs = list(
+        (
+            await db.scalars(
+                select(MedicationRegimen).where(MedicationRegimen.prescription_id == rx.id)
+            )
+        ).all()
+    )
+    for reg in rx_regs:
+        await db.execute(delete(DoseEvent).where(DoseEvent.regimen_id == reg.id))
+        time_setting = await db.get(AppSetting, f"regimen_time:{reg.id}")
+        if time_setting is not None:
+            await db.delete(time_setting)
+
+    profile_id = rx.care_profile_id
+    ref_code = rx.reference_code
+    await db.delete(rx)
+    await record_audit_log(
+        db,
+        actor_user_id=actor_user_id,
+        care_profile_id=profile_id,
+        action="prescription_deleted",
+        resource_type="prescription",
+        resource_id=prescription_id,
+        details={"reference_code": ref_code},
+    )
+    await db.commit()
+    return {"deleted": True, "prescription_id": prescription_id}

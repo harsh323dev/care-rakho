@@ -953,4 +953,107 @@ async def test_carecircle_gmail_invite_sends_email_and_auto_links_on_signup(
     assert any(m["care_profile_id"] == profile_id for m in overview.json()["members"])
 
 
+@pytest.mark.asyncio
+async def test_edit_and_delete_medicine_and_custom_reminder_time(api_client: AsyncClient) -> None:
+    reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Med Editor",
+            "email": "med-editor@example.com",
+            "password": "password123",
+            "age": 52,
+        },
+    )
+    assert reg.status_code == 201
+    uid = reg.json()["user"]["id"]
+    pid = reg.json()["care_profile_id"]
+
+    # Create manual medicine with custom 08:30 reminder time
+    create_rx = await api_client.post(
+        f"/api/v1/profiles/{pid}/prescriptions/manual",
+        json={
+            "actor_user_id": uid,
+            "doctor_name": "Dr. Rao",
+            "regimens": [
+                {
+                    "brand_name": "Crocin 500",
+                    "strength": "500 mg",
+                    "course_type": "fixed_duration",
+                    "schedule_slots": ["morning"],
+                    "timing_instruction": "After food",
+                    "duration_days": 5,
+                    "reminder_time": "08:30",
+                }
+            ],
+        },
+    )
+    assert create_rx.status_code == 200
+    rx_id = create_rx.json()["prescription_id"]
+
+    rx_list = await api_client.get(
+        f"/api/v1/profiles/{pid}/prescriptions", params={"actor_user_id": uid}
+    )
+    reg_id = rx_list.json()["prescriptions"][0]["regimens"][0]["id"]
+    assert rx_list.json()["prescriptions"][0]["regimens"][0]["reminder_time"] == "08:30"
+
+    # Activate Rx
+    verify_res = await api_client.post(
+        f"/api/v1/prescriptions/{rx_id}/verify",
+        json={
+            "actor_user_id": uid,
+            "regimens": [
+                {
+                    "regimen_id": reg_id,
+                    "brand_name": "Crocin 500",
+                    "strength": "500 mg",
+                    "course_type": "fixed_duration",
+                    "schedule_slots": ["morning"],
+                    "timing_instruction": "After food",
+                    "duration_days": 5,
+                    "include": True,
+                    "confirmed_accurate": True,
+                }
+            ],
+        },
+    )
+    assert verify_res.status_code == 200
+    active_reg_id = verify_res.json()["activated_regimens"][0]["id"]
+
+    today_1 = await api_client.get(f"/api/v1/profiles/{pid}/today", params={"actor_user_id": uid})
+    assert today_1.json()["doses"][0]["scheduled_time_label"] == "08:30 AM"
+
+    # Edit active medicine -> rename to Dolo 650, change slots to morning + night & 21:15 reminder
+    patch_res = await api_client.patch(
+        f"/api/v1/regimens/{active_reg_id}",
+        json={
+            "actor_user_id": uid,
+            "brand_name": "Dolo 650",
+            "strength": "650 mg",
+            "course_type": "ongoing",
+            "schedule_slots": ["morning", "night"],
+            "timing_instruction": "After food",
+            "duration_days": None,
+            "reminder_time": "21:15",
+        },
+    )
+    assert patch_res.status_code == 200
+    today_2 = await api_client.get(f"/api/v1/profiles/{pid}/today", params={"actor_user_id": uid})
+    assert len(today_2.json()["doses"]) == 2
+    assert all(d["brand_name"] == "Dolo 650" for d in today_2.json()["doses"])
+    assert any(d["scheduled_time_label"] == "09:15 PM" for d in today_2.json()["doses"])
+
+    # Delete medicine -> cleans up Today's Doses and empty manual prescription
+    del_res = await api_client.delete(
+        f"/api/v1/regimens/{active_reg_id}", params={"actor_user_id": uid}
+    )
+    assert del_res.status_code == 200
+    today_3 = await api_client.get(f"/api/v1/profiles/{pid}/today", params={"actor_user_id": uid})
+    assert today_3.json()["doses"] == []
+    rx_after = await api_client.get(
+        f"/api/v1/profiles/{pid}/prescriptions", params={"actor_user_id": uid}
+    )
+    assert rx_after.json()["prescriptions"] == []
+
+
+
 

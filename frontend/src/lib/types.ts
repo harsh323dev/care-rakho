@@ -166,6 +166,7 @@ export interface PrescriptionRegimen {
   schedule_slots: string[];
   timing_instruction: string;
   duration_days: number | null;
+  reminder_time?: string;
   calculated_total_units: number | null;
   confidence_status: "high" | "uncertain";
   uncertain_fields: string[];

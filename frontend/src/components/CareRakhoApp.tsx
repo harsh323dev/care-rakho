@@ -454,6 +454,7 @@ export function CareRakhoApp() {
     schedule_slots: string[];
     timing_instruction: string;
     duration_days: number | null;
+    reminder_time?: string;
   }): Promise<string | null> {
     if (!activeActorId || !selectedProfileId) return "No active profile.";
     const res = await fetch(`/api/v1/profiles/${selectedProfileId}/prescriptions/manual`, {
@@ -468,6 +469,60 @@ export function CareRakhoApp() {
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       return err.detail || "Could not create manual prescription.";
+    }
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return null;
+  }
+
+  async function handleUpdateRegimen(
+    regimenId: string,
+    payload: {
+      brand_name: string;
+      strength: string;
+      course_type: "fixed_duration" | "ongoing" | "as_needed_sos";
+      schedule_slots: string[];
+      timing_instruction: string;
+      duration_days: number | null;
+      reminder_time?: string;
+    }
+  ): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch(`/api/v1/regimens/${regimenId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor_user_id: activeActorId, ...payload }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return err.detail || "Could not update medicine.";
+    }
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return null;
+  }
+
+  async function handleDeleteRegimen(regimenId: string): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch(
+      `/api/v1/regimens/${regimenId}?actor_user_id=${encodeURIComponent(activeActorId)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return err.detail || "Could not delete medicine.";
+    }
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return null;
+  }
+
+  async function handleDeletePrescription(prescriptionId: string): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch(
+      `/api/v1/prescriptions/${prescriptionId}?actor_user_id=${encodeURIComponent(activeActorId)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return err.detail || "Could not delete prescription.";
     }
     await loadAll(actorSlugOrId, selectedProfileId);
     return null;
@@ -745,21 +800,34 @@ export function CareRakhoApp() {
 
   useEffect(() => {
     if (!notificationsEnabled || !todayData?.doses.length) return;
+    const parseDueMinutes = (label: string, slot: string): number => {
+      const match = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(label.trim());
+      if (match) {
+        let hh = parseInt(match[1], 10);
+        const mm = parseInt(match[2], 10);
+        const ampm = match[3].toUpperCase();
+        if (ampm === "PM" && hh !== 12) hh += 12;
+        if (ampm === "AM" && hh === 12) hh = 0;
+        return hh * 60 + mm;
+      }
+      const s = slot.toLowerCase();
+      return s.includes("morning") ? 8 * 60 : s.includes("afternoon") ? 13 * 60 + 30 : 21 * 60;
+    };
     const checkSchedule = () => {
-      const hour = new Date().getHours();
-      const todayKey = new Date().toISOString().slice(0, 10);
+      const now = new Date();
+      const nowMinutes = now.getHours() * 60 + now.getMinutes();
+      const todayKey = now.toISOString().slice(0, 10);
       const pending = todayData.doses.filter(
         (d) => d.status === "scheduled" || d.status === "unconfirmed_intake"
       );
       for (const dose of pending) {
-        const slot = dose.slot_label.toLowerCase();
-        const dueHour = slot.includes("morning") ? 8 : slot.includes("afternoon") ? 13 : 20;
-        if (hour < dueHour) continue;
+        const dueMinutes = parseDueMinutes(dose.scheduled_time_label, dose.slot_label);
+        if (nowMinutes < dueMinutes) continue;
         const firedKey = `carerakho_notified_${todayKey}_${dose.id}`;
         if (window.localStorage.getItem(firedKey)) continue;
         window.localStorage.setItem(firedKey, "1");
         showCareNotification(
-          `Medicine Time: ${dose.brand_name}`,
+          `Medicine Time (${dose.scheduled_time_label}): ${dose.brand_name}`,
           `Namaste ${todayData.care_profile.display_name} ji, it's time for ${dose.brand_name} (${dose.timing_instruction}).`
         );
         triggerFreeCareCall();
@@ -1322,8 +1390,13 @@ export function CareRakhoApp() {
                 prescriptions={prescriptions}
                 canVerifyRx={Boolean(activeMember?.permissions.can_verify_rx)}
                 isFirstRun={prescriptions.length === 0}
+                notificationsEnabled={notificationsEnabled}
+                onEnableNotifications={handleEnableNotifications}
                 onUploadFile={handleUploadFile}
                 onCreateManualRx={handleCreateManualRx}
+                onUpdateRegimen={handleUpdateRegimen}
+                onDeleteRegimen={handleDeleteRegimen}
+                onDeletePrescription={handleDeletePrescription}
                 onVerifyPrescription={handleVerifyPrescription}
               />
             )}
