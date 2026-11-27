@@ -646,6 +646,17 @@ export function ChannelsTab({
               Bind your personal Telegram chat to <strong>{patientName}</strong>, or unlink a number from old profiles anytime.
             </p>
 
+            {channelsMeta?.telegram_bot_username && !linkCommand && (
+              <a
+                href={`https://t.me/${channelsMeta.telegram_bot_username}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-2.5 inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-sky-300 bg-white px-3 text-xs font-bold text-sky-800 shadow-2xs transition hover:bg-sky-50"
+              >
+                <ExternalLink className="h-3.5 w-3.5" /> Open @{channelsMeta.telegram_bot_username} in Telegram
+              </a>
+            )}
+
             {linkCommand && (
               <div className="mt-2.5 space-y-2 rounded-xl border border-sky-300 bg-sky-50 px-3 py-2.5 text-xs text-sky-950">
                 {linkDeepLink && (

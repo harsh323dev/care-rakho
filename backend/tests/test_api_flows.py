@@ -795,6 +795,17 @@ async def test_telegram_pin_variants_link_unlink_and_no_unauth_demo_leak(
     assert deep_link_res.json()["status"] == "linked"
     assert deep_link_res.json()["care_profile_id"] == main_profile_id
 
+    # 7. Save Telegram bot @username persistently so UI deep links always appear
+    save_bot = await api_client.post(
+        "/api/v1/system/telegram-bot",
+        json={"bot_username": "https://t.me/carerakho_test_bot"},
+    )
+    assert save_bot.status_code == 200
+    assert save_bot.json()["telegram_bot_username"] == "carerakho_test_bot"
+
+    status_after = await api_client.get("/api/v1/system/status")
+    assert status_after.json()["ai"]["channels"]["telegram_bot_username"] == "carerakho_test_bot"
+
 
 @pytest.mark.asyncio
 async def test_forgot_password_email_delivery_and_production_honesty(

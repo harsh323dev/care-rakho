@@ -2,8 +2,9 @@
 
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -12,6 +13,7 @@ from app.core.telegram_client import (
     ensure_telegram_bot_metadata,
     get_effective_telegram_token,
     load_persisted_telegram_config,
+    persist_telegram_username,
 )
 from app.db.seed import purge_demo_data, seed_demo_data
 from app.modules.auth.router import router as auth_router
@@ -83,6 +85,24 @@ def create_app() -> FastAPI:
             "environment": settings.environment,
             "ai": ai,
         }
+
+    class BotUsernamePayload(BaseModel):
+        bot_username: str
+
+    @application.post("/api/v1/system/telegram-bot", tags=["system"])
+    async def save_telegram_bot_username(
+        payload: BotUsernamePayload,
+        db: AsyncSession = Depends(get_db),
+    ) -> dict[str, str]:
+        """Save Telegram bot @username in PostgreSQL so direct t.me links always show in UI."""
+        clean = payload.bot_username.strip().lstrip("@")
+        if "t.me/" in clean:
+            clean = clean.split("t.me/")[-1].split("?")[0].strip("/")
+        if not clean or len(clean) < 3:
+            raise HTTPException(status_code=400, detail="Enter a valid Telegram bot username (e.g. my_care_bot).")
+        saved = await persist_telegram_username(db, clean)
+        await db.commit()
+        return {"telegram_bot_username": saved}
 
     return application
 

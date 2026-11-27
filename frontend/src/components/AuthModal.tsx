@@ -16,6 +16,7 @@ import type { AppLanguage } from "@/lib/types";
 interface AuthPanelProps {
   defaultLanguage: AppLanguage;
   telegramBotUsername?: string;
+  onBotUsernameSaved?: (username: string) => void;
   onAuthenticated: (
     token: string,
     user: { id: string; slug: string; display_name: string }
@@ -26,6 +27,7 @@ interface AuthPanelProps {
 export function AuthPanel({
   defaultLanguage,
   telegramBotUsername,
+  onBotUsernameSaved,
   onAuthenticated,
   onClose,
 }: AuthPanelProps) {
@@ -43,6 +45,8 @@ export function AuthPanel({
   const [pinHandle, setPinHandle] = useState("");
   const [pinCode, setPinCode] = useState("");
   const [showAdvancedPush, setShowAdvancedPush] = useState(false);
+  const [botUsernameInput, setBotUsernameInput] = useState("");
+  const [editingBotName, setEditingBotName] = useState(false);
 
   // Forgot password state
   const [resetRequested, setResetRequested] = useState(false);
@@ -323,15 +327,79 @@ export function AuthPanel({
               <p>
                 Open <strong>CareRakho Health Bot</strong> in Telegram &amp; tap <strong>Start</strong> (or send <code className="rounded bg-sky-100 px-1.5 py-0.5 font-mono font-bold text-sky-900">LOGIN</code>). The bot immediately sends your PIN + a 1-Tap Auto-Login link!
               </p>
-              {telegramBotUsername && (
-                <a
-                  href={`https://t.me/${telegramBotUsername}?start=login`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 text-xs font-bold text-white shadow-sm transition hover:bg-sky-700"
-                >
-                  <ExternalLink className="h-4 w-4" /> Open @{telegramBotUsername} in Telegram
-                </a>
+              {telegramBotUsername && !editingBotName ? (
+                <div className="space-y-1.5">
+                  <a
+                    href={`https://t.me/${telegramBotUsername}?start=login`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 text-xs font-bold text-white shadow-sm transition hover:bg-sky-700"
+                  >
+                    <ExternalLink className="h-4 w-4" /> Open @{telegramBotUsername} in Telegram
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBotUsernameInput(telegramBotUsername);
+                      setEditingBotName(true);
+                    }}
+                    className="text-[10px] font-semibold text-slate-500 underline hover:text-slate-800"
+                  >
+                    Wrong bot link? Change @{telegramBotUsername}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-xl border border-sky-200 bg-white p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Set your bot @username once for 1-tap opening:
+                    </span>
+                    <a
+                      href="https://t.me"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-100 px-2.5 py-1 text-[11px] font-bold text-sky-900 hover:bg-sky-200"
+                    >
+                      <ExternalLink className="h-3 w-3" /> Open Telegram
+                    </a>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={botUsernameInput}
+                      onChange={(e) => setBotUsernameInput(e.target.value)}
+                      placeholder="e.g. carerakho_health_bot"
+                      className="min-h-[36px] flex-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 text-xs text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={submitting || botUsernameInput.trim().length < 3}
+                      onClick={async () => {
+                        setError(null);
+                        setSubmitting(true);
+                        try {
+                          const res = await fetch("/api/v1/system/telegram-bot", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ bot_username: botUsernameInput.trim() }),
+                          });
+                          const data = await res.json().catch(() => ({}));
+                          if (!res.ok) {
+                            setError(data.detail || "Could not save bot username.");
+                            return;
+                          }
+                          onBotUsernameSaved?.(data.telegram_bot_username);
+                          setEditingBotName(false);
+                        } finally {
+                          setSubmitting(false);
+                        }
+                      }}
+                      className="min-h-[36px] shrink-0 rounded-lg bg-sky-700 px-3 text-xs font-bold text-white hover:bg-sky-800 disabled:opacity-50"
+                    >
+                      Save Bot Link
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
 
@@ -690,6 +758,7 @@ interface AuthModalProps {
   open: boolean;
   defaultLanguage: AppLanguage;
   telegramBotUsername?: string;
+  onBotUsernameSaved?: (username: string) => void;
   onClose: () => void;
   onAuthenticated: (
     token: string,
@@ -701,6 +770,7 @@ export function AuthModal({
   open,
   defaultLanguage,
   telegramBotUsername,
+  onBotUsernameSaved,
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
@@ -709,6 +779,7 @@ export function AuthModal({
       <AuthPanel
         defaultLanguage={defaultLanguage}
         telegramBotUsername={telegramBotUsername}
+        onBotUsernameSaved={onBotUsernameSaved}
         onAuthenticated={onAuthenticated}
         onClose={onClose}
       />

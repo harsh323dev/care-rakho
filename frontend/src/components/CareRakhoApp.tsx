@@ -862,6 +862,26 @@ export function CareRakhoApp() {
               <AuthPanel
                 defaultLanguage={language}
                 telegramBotUsername={systemStatus?.ai.channels?.telegram_bot_username}
+                onBotUsernameSaved={(uname) => {
+                  setSystemStatus((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          ai: {
+                            ...prev.ai,
+                            channels: {
+                              telegram_live: prev.ai.channels?.telegram_live ?? true,
+                              whatsapp_live: prev.ai.channels?.whatsapp_live ?? false,
+                              voice_call_live: prev.ai.channels?.voice_call_live ?? false,
+                              mcp_enabled: prev.ai.channels?.mcp_enabled ?? true,
+                              ...prev.ai.channels,
+                              telegram_bot_username: uname,
+                            },
+                          },
+                        }
+                      : prev
+                  );
+                }}
                 onAuthenticated={handleAuthenticated}
               />
             </section>
@@ -1284,6 +1304,26 @@ export function CareRakhoApp() {
         open={authModalOpen}
         defaultLanguage={language}
         telegramBotUsername={systemStatus?.ai.channels?.telegram_bot_username}
+        onBotUsernameSaved={(uname) => {
+          setSystemStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ai: {
+                    ...prev.ai,
+                    channels: {
+                      telegram_live: prev.ai.channels?.telegram_live ?? true,
+                      whatsapp_live: prev.ai.channels?.whatsapp_live ?? false,
+                      voice_call_live: prev.ai.channels?.voice_call_live ?? false,
+                      mcp_enabled: prev.ai.channels?.mcp_enabled ?? true,
+                      ...prev.ai.channels,
+                      telegram_bot_username: uname,
+                    },
+                  },
+                }
+              : prev
+          );
+        }}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleAuthenticated}
       />

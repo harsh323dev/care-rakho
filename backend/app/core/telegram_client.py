@@ -38,6 +38,16 @@ async def _upsert_setting(db: AsyncSession, key: str, value: str) -> None:
     await db.flush()
 
 
+async def persist_telegram_username(db: AsyncSession, username: str) -> str:
+    """Persist bot @username to memory and PostgreSQL for permanent t.me deep links."""
+    global _RUNTIME_TELEGRAM_USERNAME
+    clean = username.strip().lstrip("@")
+    if clean:
+        _RUNTIME_TELEGRAM_USERNAME = clean
+        await _upsert_setting(db, "telegram_bot_username", clean)
+    return clean
+
+
 async def persist_telegram_token(db: AsyncSession, token: str | None) -> None:
     """Persist bot token to memory and PostgreSQL so Render restarts never lose it."""
     clean = (token or "").strip()
