@@ -29,7 +29,10 @@ from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.telegram_client import (
+    CARERAKHO_REPLY_KEYBOARD,
+    ensure_telegram_bot_metadata,
     get_effective_telegram_token,
+    get_effective_telegram_username,
     normalize_channel_handle_variants,
     remember_telegram_token,
     send_telegram_message,
@@ -89,9 +92,19 @@ class ManualChannelLinkRequest(BaseModel):
 
 
 async def _send_telegram_reply(
-    chat_id: int | str, text: str, settings: Settings, override_token: str | None = None
+    chat_id: int | str,
+    text: str,
+    settings: Settings,
+    override_token: str | None = None,
+    reply_markup: dict[str, object] | None = CARERAKHO_REPLY_KEYBOARD,
 ) -> bool:
-    return await send_telegram_message(chat_id, text, settings, override_token=override_token)
+    return await send_telegram_message(
+        chat_id,
+        text,
+        settings,
+        override_token=override_token,
+        reply_markup=reply_markup,
+    )
 
 
 async def _download_telegram_file(
@@ -238,6 +251,33 @@ async def _ingest_channel_rx_photo(
     }
 
 
+def _is_placeholder_name(name: str | None) -> bool:
+    clean = (name or "").strip()
+    return (
+        not clean
+        or clean.startswith("Patient (")
+        or clean.startswith("@")
+        or clean in {"CareRakho Friend", "New Friend", "Friend"}
+    )
+
+
+async def _upgrade_placeholder_name(
+    db: AsyncSession, user: User | None, prof: CareProfile | None, display_hint: str | None
+) -> None:
+    clean_hint = (display_hint or "").strip()
+    if not clean_hint:
+        return
+    changed = False
+    if user is not None and _is_placeholder_name(user.display_name):
+        user.display_name = clean_hint[:120]
+        changed = True
+    if prof is not None and _is_placeholder_name(prof.display_name):
+        prof.display_name = clean_hint[:120]
+        changed = True
+    if changed:
+        await db.flush()
+
+
 async def _resolve_channel_user_and_profile(
     db: AsyncSession,
     channel: str,
@@ -273,6 +313,8 @@ async def _resolve_channel_user_and_profile(
             if clean_username and link.external_username != clean_username:
                 link.external_username = clean_username
                 link.display_label = f"@{clean_username} ({clean_handle})"
+            user_obj = await db.get(User, link.user_id)
+            await _upgrade_placeholder_name(db, user_obj, prof, display_hint)
             return prof, link.user_id, False
 
     # 2. Legacy User lookup (phone_masked or channel slug)
@@ -290,6 +332,7 @@ async def _resolve_channel_user_and_profile(
             .order_by(CareProfile.created_at)
         )
         if prof is not None:
+            await _upgrade_placeholder_name(db, user, prof, display_hint)
             # Backfill ChannelLink so users can view and unlink this handle in UI
             existing_link = await db.scalar(
                 select(ChannelLink).where(
@@ -319,10 +362,7 @@ async def _resolve_channel_user_and_profile(
 
     # 3. Auto-onboard new user directly from WhatsApp or Telegram
     slug = f"{clean_channel}-{clean_slug_suffix or secrets.token_hex(4)}"
-    friendly_name = (
-        (display_hint or "").strip()
-        or (f"@{clean_username}" if clean_username else f"Patient ({clean_handle})")
-    )
+    friendly_name = (display_hint or "").strip() or "CareRakho Friend"
     new_user = User(
         slug=slug,
         display_name=friendly_name[:120],
@@ -544,8 +584,9 @@ async def list_channel_links(
 async def create_channel_link_code(
     payload: ChannelLinkCodeRequest,
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Generate a 6-digit /link code so a user can bind their Telegram bot to an existing profile."""
+    """Generate a 6-digit /link code (and direct Telegram deep link) for an existing CareProfile."""
     profile = await assert_profile_access(
         db, payload.actor_user_id, payload.care_profile_id, required_permission="can_view_adherence"
     )
@@ -565,9 +606,15 @@ async def create_channel_link_code(
         )
     )
     await db.commit()
+    bot_username = await ensure_telegram_bot_metadata(settings)
+    if not bot_username:
+        bot_username = get_effective_telegram_username(settings)
+    deep_link = f"https://t.me/{bot_username}?start=link_{raw_code}" if bot_username else None
     return {
         "link_code": raw_code,
         "command": f"/link {raw_code}",
+        "deep_link": deep_link,
+        "bot_username": bot_username or None,
         "care_profile_id": profile.id,
         "care_profile_name": profile.display_name,
         "expires_in_minutes": 15,
@@ -967,6 +1014,22 @@ async def dispatch_reminder_or_escalate(
     }
 
 
+def _extract_name_update(text: str) -> str | None:
+    """Extract a first/display name from '/name Harsh', 'Mera naam Harsh hai', or 'My name is Harsh'."""
+    clean = text.strip()
+    if clean.lower().startswith("/name"):
+        rest = clean[5:].strip()
+        return rest[:80] if rest else ""
+    m = re.match(
+        r"^(?:mera\s+naam|my\s+name\s+is|i\s+am|main)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s.'-]{1,40})(?:\s+hai|\s+hoon)?[.!]*$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).strip()
+    return None
+
+
 @router.post("/channels/telegram/webhook")
 @router.post("/channels/telegram/webhook/{bot_token}")
 async def telegram_webhook(
@@ -982,6 +1045,8 @@ async def telegram_webhook(
     if explicit_token:
         remember_telegram_token(explicit_token)
     effective_token = get_effective_telegram_token(settings, explicit_token)
+    if effective_token:
+        await ensure_telegram_bot_metadata(settings, override_token=effective_token)
 
     update = await request.json()
     msg = update.get("message") or update.get("edited_message") or {}
@@ -993,7 +1058,12 @@ async def telegram_webhook(
     msg_from = msg.get("from") or {}
     tg_username = str(msg_from.get("username") or "").strip().lstrip("@").lower() or None
     tg_full_name = " ".join(
-        part for part in [str(msg_from.get("first_name") or "").strip(), str(msg_from.get("last_name") or "").strip()] if part
+        part
+        for part in [
+            str(msg_from.get("first_name") or "").strip(),
+            str(msg_from.get("last_name") or "").strip(),
+        ]
+        if part
     ).strip()
 
     text = str(msg.get("text") or msg.get("caption") or "").strip()
@@ -1005,19 +1075,26 @@ async def telegram_webhook(
         unlink_msg = (
             "✅ Aapka Telegram is CareRakho profile se unlink ho gaya hai.\n\n"
             "• Naya profile shuru karne ke liye /start bhejein.\n"
-            "• Apne web email account se jodne ke liye website ke 'Telegram, Bot & Calls' tab se 6-digit Link Code lekar '/link 123456' bhejein."
+            "• Apne web email account se jodne ke liye website ke 'Bot & Call' tab se 'Link Telegram' dabayein ya '/link 123456' bhejein."
         )
         await _send_telegram_reply(chat_id, unlink_msg, settings, override_token=effective_token)
         return {"ok": True, "status": "unlinked", "reply": unlink_msg}
 
-    # Command 2: /link <code> (or "link 123456") -> link this Telegram chat directly to an existing CareProfile
-    if text.lower().startswith("/link") or re.match(r"^link\s+\d{6}$", text.lower()):
+    # Support deep-link "/start link_123456" just like "/link 123456"
+    start_link_match = re.match(r"^/start(?:@\S+)?\s+link[_-](\d{6})$", text, re.IGNORECASE)
+    extracted_link_code: str | None = None
+    if start_link_match:
+        extracted_link_code = start_link_match.group(1)
+    elif text.lower().startswith("/link") or re.match(r"^link\s+\d{6}$", text.lower()):
         parts = text.split()
-        link_code = parts[1].strip() if len(parts) > 1 else ""
-        if not link_code:
+        extracted_link_code = parts[1].strip() if len(parts) > 1 else ""
+
+    # Command 2: /link <code> or /start link_<code>
+    if extracted_link_code is not None:
+        if not extracted_link_code:
             help_link = (
-                "Kripya CareRakho website par Sign In karke 'Telegram, Bot & Calls -> Link Telegram' se 6-digit code lein "
-                "aur aise bhejein: /link 123456"
+                "Kripya CareRakho website par Sign In karke 'Bot & Call -> Link Telegram' button dabayein, "
+                "ya 6-digit code lekar bhejein: /link 123456"
             )
             await _send_telegram_reply(chat_id, help_link, settings, override_token=effective_token)
             return {"ok": True, "reply": help_link}
@@ -1040,7 +1117,7 @@ async def telegram_webhook(
             exp = c.expires_at if c.expires_at.tzinfo else c.expires_at.replace(tzinfo=UTC)
             if exp < now:
                 continue
-            if hmac.compare_digest(_hash_password(link_code, c.salt), c.code_hash):
+            if hmac.compare_digest(_hash_password(extracted_link_code, c.salt), c.code_hash):
                 matched_link_code = c
                 break
 
@@ -1103,16 +1180,63 @@ async def telegram_webhook(
             )
             return {"ok": True, **res}
 
-    # Explicit /start handler for fresh Telegram users
+    # Explicit /name or conversational name update ("Mera naam Harsh hai")
+    name_update = _extract_name_update(text)
+    if name_update is not None:
+        if not name_update:
+            ask_name = "Kripya apna pehla naam likhein, jaise: /name Harsh"
+            await _send_telegram_reply(chat_id, ask_name, settings, override_token=effective_token)
+            return {"ok": True, "reply": ask_name}
+        owner_user = await db.get(User, owner_id)
+        if owner_user is not None:
+            owner_user.display_name = name_update[:120]
+        profile.display_name = name_update[:120]
+        await db.commit()
+        named_msg = (
+            f"Bahut accha {profile.display_name} ji! 🙏 Maine aapka naam save kar liya hai.\n\n"
+            "Ab aap niche diye buttons se apni dawai check kar sakte hain, parchi ki photo bhej sakte hain, ya 'LOGIN' dabakar website open kar sakte hain."
+        )
+        await _send_telegram_reply(chat_id, named_msg, settings, override_token=effective_token)
+        return {"ok": True, "reply": named_msg}
+
+    # Deep-link "/start login" or "/login"
+    if text.lower().startswith("/login") or re.match(r"^/start(?:@\S+)?\s+login$", text, re.IGNORECASE):
+        text = "LOGIN"
+
+    # /meds shortcut command
+    if text.lower().startswith("/meds"):
+        text = "Aaj kaunsi dawai leni hai?"
+
+    # /help shortcut command
+    if text.lower().startswith("/help"):
+        help_msg = (
+            f"Namaste {profile.display_name} ji! 🙏 CareRakho Bot Commands:\n\n"
+            "• /meds — Aaj ki dawai aur khane ka samay dekhein\n"
+            "• /login — Website dashboard ke liye 6-digit PIN paayein\n"
+            "• /name <Naam> — Apna ya patient ka naam set karein (jaise /name Ramesh)\n"
+            "• /unlink — Telegram ko is profile se alag karein\n"
+            "• 📸 Parchi Photo — Camera se prescription photo bhejein"
+        )
+        await _send_telegram_reply(chat_id, help_msg, settings, override_token=effective_token)
+        return {"ok": True, "reply": help_msg}
+
+    # Explicit /start handler for fresh or returning Telegram users
     if text.lower().startswith("/start"):
+        has_real_name = not _is_placeholder_name(profile.display_name)
+        name_greeting = f"Namaste {profile.display_name} ji!" if has_real_name else "Namaste ji!"
+        name_prompt = (
+            "Agar aap kisi aur naam se profile rakhna chahein (jaise /name Ramesh), toh woh likh sakte hain.\n"
+            if has_real_name
+            else "Shuru karne ke liye kripya apna pehla naam likhein (jaise: /name Harsh)!\n\n"
+        )
         start_msg = (
-            f"Namaste {profile.display_name}! 🙏 Swagatam CareRakho Health Bot par.\n\n"
-            "Aapka Telegram profile ready hai! Aap yahan seedha use kar sakte hain:\n"
-            "💊 Dawai ke bare mein poochhein: 'Aaj kaunsi dawai leni hai?' ya 'Abhi khana khalu?'\n"
-            "📸 Apni parchi (prescription) ki photo camera se bhejein\n"
-            "🔑 Website Dashboard open karne ke liye 'LOGIN' likhein\n"
-            "🔗 Kisi aur profile se jodne/hatane ke liye '/unlink' ya '/link <code>' use karein\n\n"
-            f"🆔 Aapka Telegram ID: {chat_id}"
+            f"{name_greeting} 🙏 Swagatam CareRakho Health Bot par.\n"
+            f"{name_prompt}\n"
+            "Neeche diye buttons ya seedha message use karein:\n"
+            "💊 Dawai poochhein: 'Aaj kaunsi dawai leni hai?'\n"
+            "📸 Parchi (prescription) ki photo bhejein\n"
+            "🔑 Website open karne ke liye 'LOGIN' likhein\n\n"
+            f"🆔 Telegram ID: {chat_id}"
         )
         db.add(
             ChannelEvent(
@@ -1135,12 +1259,17 @@ async def telegram_webhook(
     generated_pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, text)
     if generated_pin:
         magic_url = f"{settings.frontend_public_url.rstrip('/')}/?channel=telegram&handle={sender}&pin={generated_pin}"
+        name_tip = (
+            "\n\nTip: Apna naam set karne ke liye `/name Harsh` bhejein."
+            if _is_placeholder_name(profile.display_name)
+            else ""
+        )
         reply_msg = (
             f"🔑 CareRakho Web Login PIN: {generated_pin}\n"
             f"🆔 Telegram ID: {chat_id} ({sender})\n"
             f"👤 Profile: {profile.display_name}\n\n"
             f"⚡ 1-Tap Auto Login Link (is par click karein):\n{magic_url}\n\n"
-            "Ya CareRakho website par 'Chat PIN ⚡' mein jakar bas yeh 6-digit PIN daalein (15 min valid)."
+            f"Ya CareRakho website par 'Chat PIN ⚡' mein bas yeh 6-digit PIN daalein (15 min valid).{name_tip}"
         )
         db.add(
             ChannelEvent(

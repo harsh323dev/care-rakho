@@ -558,6 +558,14 @@ async def test_telegram_pin_variants_link_unlink_and_no_unauth_demo_leak(
     assert unauth.json()["active_actor"] is None
     assert unauth.json()["members"] == []
 
+    # Unlinked Telegram @username must NOT receive a web-displayed PIN or create phantom account
+    unlinked_req = await api_client.post(
+        "/api/v1/auth/channel-pin/request",
+        json={"channel": "telegram", "sender_handle": "@unknown_person"},
+    )
+    assert unlinked_req.status_code == 400
+    assert "send 'LOGIN'" in unlinked_req.json()["detail"]
+
     # 2. Telegram /start + LOGIN from personal chat creates profile & sends PIN + 1-tap URL
     start_res = await api_client.post(
         "/api/v1/channels/telegram/webhook/925189595:fake-test-token",
@@ -713,6 +721,60 @@ async def test_telegram_pin_variants_link_unlink_and_no_unauth_demo_leak(
         "/api/v1/channels/links", params={"actor_user_id": main_user_id}
     )
     assert links_final.json()["links"] == []
+
+    # 6. Fresh Telegram user without first_name is asked for name (never labeled "Patient (tg:...)"),
+    # and /name + /start link_<code> deep links work smoothly
+    no_name_start = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 55443322},
+                "from": {"id": 55443322},
+                "text": "/start",
+            }
+        },
+    )
+    assert no_name_start.status_code == 200
+    assert "Patient (" not in no_name_start.json()["reply"]
+    assert "/name" in no_name_start.json()["reply"]
+
+    set_name = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 55443322},
+                "from": {"id": 55443322},
+                "text": "/name Sunita",
+            }
+        },
+    )
+    assert set_name.status_code == 200
+    assert "Sunita ji" in set_name.json()["reply"]
+
+    # Deep-link /start link_<code> binds Telegram in one tap
+    link_code_3 = (
+        await api_client.post(
+            "/api/v1/channels/links/code",
+            json={
+                "actor_user_id": main_user_id,
+                "care_profile_id": main_profile_id,
+                "channel": "telegram",
+            },
+        )
+    ).json()["link_code"]
+    deep_link_res = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 55443322},
+                "from": {"id": 55443322, "first_name": "Sunita"},
+                "text": f"/start link_{link_code_3}",
+            }
+        },
+    )
+    assert deep_link_res.status_code == 200
+    assert deep_link_res.json()["status"] == "linked"
+    assert deep_link_res.json()["care_profile_id"] == main_profile_id
 
 
 @pytest.mark.asyncio

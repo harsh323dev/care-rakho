@@ -6,6 +6,7 @@ import {
   Check,
   CheckCheck,
   Copy,
+  ExternalLink,
   FileUp,
   Link2,
   Mic,
@@ -46,7 +47,7 @@ interface ChannelsTabProps {
   }) => Promise<{ status?: string; reminder_text?: string; call_script?: string; error?: string }>;
   onGenerateLinkCode?: (
     careProfileId: string
-  ) => Promise<{ link_code?: string; command?: string; error?: string }>;
+  ) => Promise<{ link_code?: string; command?: string; deep_link?: string | null; error?: string }>;
   onUnlinkChannel?: (linkId: string) => Promise<void>;
   onRefresh?: () => Promise<void>;
   onOpenAuthModal?: () => void;
@@ -79,6 +80,7 @@ export function ChannelsTab({
   const [messageText, setMessageText] = useState("");
   const [busy, setBusy] = useState(false);
   const [linkCommand, setLinkCommand] = useState<string | null>(null);
+  const [linkDeepLink, setLinkDeepLink] = useState<string | null>(null);
   const [linkCopied, setLinkCopied] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
 
@@ -622,8 +624,12 @@ export function ChannelsTab({
                       setBusy(true);
                       try {
                         const res = await onGenerateLinkCode(selectedProfileId);
-                        if (res.error) setLinkError(res.error);
-                        else if (res.command) setLinkCommand(res.command);
+                        if (res.error) {
+                          setLinkError(res.error);
+                        } else {
+                          if (res.command) setLinkCommand(res.command);
+                          setLinkDeepLink(res.deep_link || null);
+                        }
                       } finally {
                         setBusy(false);
                       }
@@ -641,29 +647,41 @@ export function ChannelsTab({
             </p>
 
             {linkCommand && (
-              <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50 px-3 py-2 text-xs text-sky-950">
-                <div>
-                  <span className="font-semibold">Send in Telegram Bot:</span>{" "}
-                  <code className="rounded bg-white px-1.5 py-0.5 font-mono font-bold text-sky-900">
-                    {linkCommand}
-                  </code>
+              <div className="mt-2.5 space-y-2 rounded-xl border border-sky-300 bg-sky-50 px-3 py-2.5 text-xs text-sky-950">
+                {linkDeepLink && (
+                  <a
+                    href={linkDeepLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3 text-xs font-bold text-white shadow-xs transition hover:bg-sky-700"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" /> Open Telegram Bot &amp; Link in 1 Tap
+                  </a>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold">Or paste in Telegram Bot:</span>{" "}
+                    <code className="rounded bg-white px-1.5 py-0.5 font-mono font-bold text-sky-900">
+                      {linkCommand}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard?.writeText(linkCommand);
+                        setLinkCopied(true);
+                        setTimeout(() => setLinkCopied(false), 2000);
+                      } catch {
+                        // Clipboard blocked on non-HTTPS context
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-2 py-1 text-[11px] font-bold text-white"
+                  >
+                    {linkCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    {linkCopied ? "Copied" : "Copy"}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard?.writeText(linkCommand);
-                      setLinkCopied(true);
-                      setTimeout(() => setLinkCopied(false), 2000);
-                    } catch {
-                      // Clipboard blocked on non-HTTPS context
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-2 py-1 text-[11px] font-bold text-white"
-                >
-                  {linkCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                  {linkCopied ? "Copied" : "Copy"}
-                </button>
               </div>
             )}
 

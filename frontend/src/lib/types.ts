@@ -12,6 +12,7 @@ export interface SystemStatus {
     rx_vision_label: string;
     channels?: {
       telegram_live: boolean;
+      telegram_bot_username?: string;
       whatsapp_live: boolean;
       voice_call_live: boolean;
       email_live?: boolean;

@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, init_db
-from app.core.telegram_client import get_effective_telegram_token
+from app.core.telegram_client import ensure_telegram_bot_metadata, get_effective_telegram_token
 from app.db.seed import purge_demo_data, seed_demo_data
 from app.modules.auth.router import router as auth_router
 from app.modules.carecircle.router import router as carecircle_router
@@ -67,10 +67,12 @@ def create_app() -> FastAPI:
     @application.get("/api/v1/system/status", tags=["system"])
     async def system_status() -> dict[str, object]:
         """Expose non-secret Dual-Mode AI availability status."""
+        bot_username = await ensure_telegram_bot_metadata(settings)
         ai = settings.ai_capabilities()
         channels = ai.get("channels")
         if isinstance(channels, dict):
             channels["telegram_live"] = bool(get_effective_telegram_token(settings))
+            channels["telegram_bot_username"] = bot_username
         return {
             "app": settings.app_name,
             "environment": settings.environment,

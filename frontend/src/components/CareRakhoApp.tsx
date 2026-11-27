@@ -59,6 +59,8 @@ export function CareRakhoApp() {
   const [magicLinkBanner, setMagicLinkBanner] = useState<string | null>(null);
   const [idleMinutes, setIdleMinutes] = useState<5 | 15 | 30>(15);
   const [idleWarningSeconds, setIdleWarningSeconds] = useState<number | null>(null);
+  const [editingName, setEditingName] = useState("");
+  const [savingName, setSavingName] = useState(false);
   const lastActivityRef = useRef<number>(Date.now());
   const initialRoutedRef = useRef(false);
 
@@ -453,7 +455,7 @@ export function CareRakhoApp() {
 
   async function handleGenerateLinkCode(
     careProfileId: string
-  ): Promise<{ link_code?: string; command?: string; error?: string }> {
+  ): Promise<{ link_code?: string; command?: string; deep_link?: string | null; error?: string }> {
     if (!activeActorId) return { error: "Please sign in first." };
     const res = await fetch("/api/v1/channels/links/code", {
       method: "POST",
@@ -466,7 +468,33 @@ export function CareRakhoApp() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) return { error: data.detail || "Could not generate link code." };
-    return { link_code: data.link_code, command: data.command };
+    return {
+      link_code: data.link_code,
+      command: data.command,
+      deep_link: data.deep_link || null,
+    };
+  }
+
+  async function handleUpdateProfileName(newName: string): Promise<void> {
+    const clean = newName.trim();
+    if (!clean || !authToken) return;
+    setSavingName(true);
+    try {
+      const res = await fetch("/api/v1/auth/me", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ display_name: clean }),
+      });
+      if (res.ok) {
+        setEditingName("");
+        await loadAll(actorSlugOrId, selectedProfileId);
+      }
+    } finally {
+      setSavingName(false);
+    }
   }
 
   async function handleUnlinkChannel(linkId: string): Promise<void> {
@@ -757,7 +785,7 @@ export function CareRakhoApp() {
                   : "bg-slate-100 text-slate-700 hover:bg-slate-200"
               }`}
             >
-              <Bot className="h-4 w-4" /> Telegram, Bot &amp; Calls
+              <Bot className="h-4 w-4" /> Bot &amp; Call
             </button>
             <button
               type="button"
@@ -826,6 +854,7 @@ export function CareRakhoApp() {
             <section className="rounded-[32px] border border-slate-200 bg-white p-5 shadow-md sm:p-6 lg:col-span-6">
               <AuthPanel
                 defaultLanguage={language}
+                telegramBotUsername={systemStatus?.ai.channels?.telegram_bot_username}
                 onAuthenticated={handleAuthenticated}
               />
             </section>
@@ -908,6 +937,46 @@ export function CareRakhoApp() {
               CareSafe safety risks. It never diagnoses or changes treatment—always confirm medical
               decisions with your doctor or pharmacist.
             </p>
+
+            {/* Prompt Telegram users with placeholder name to enter their first name */}
+            {familyOverview?.active_actor?.display_name &&
+              (familyOverview.active_actor.display_name.startsWith("Patient (") ||
+                familyOverview.active_actor.display_name === "CareRakho Friend" ||
+                familyOverview.active_actor.display_name.startsWith("@")) && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleUpdateProfileName(editingName);
+                  }}
+                  className="mb-4 flex flex-col gap-2 rounded-2xl border border-sky-300 bg-sky-50 p-4 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div>
+                    <p className="text-sm font-bold text-sky-950">
+                      Namaste! What should we call you?
+                    </p>
+                    <p className="text-xs text-sky-900">
+                      Enter your first name so Telegram &amp; reminders address you personally.
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={editingName}
+                      onChange={(e) => setEditingName(e.target.value)}
+                      placeholder="Your first name (e.g. Harsh)"
+                      className="min-h-[40px] rounded-xl border border-sky-300 bg-white px-3 text-sm text-slate-900"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingName || editingName.trim().length < 2}
+                      className="min-h-[40px] rounded-xl bg-sky-700 px-4 text-xs font-bold text-white hover:bg-sky-800 disabled:opacity-50"
+                    >
+                      {savingName ? "Saving..." : "Save Name"}
+                    </button>
+                  </div>
+                </form>
+              )}
 
             {accessError && (
               <div className="mb-4 rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm font-semibold text-rose-900 shadow-xs">
@@ -1014,7 +1083,7 @@ export function CareRakhoApp() {
             }`}
           >
             <Bot className="h-4.5 w-4.5" />
-            <span>Bot &amp; Link</span>
+            <span>Bot &amp; Call</span>
           </button>
           <button
             type="button"
@@ -1041,6 +1110,30 @@ export function CareRakhoApp() {
             Handle: @{familyOverview?.active_actor?.slug || actorSlugOrId} • Signed-in Account
           </p>
         </div>
+
+        {/* Edit First Name directly inside Profile Modal */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleUpdateProfileName(editingName);
+          }}
+          className="mt-3 flex gap-2"
+        >
+          <input
+            type="text"
+            value={editingName}
+            onChange={(e) => setEditingName(e.target.value)}
+            placeholder="Update your first name..."
+            className="min-h-[38px] flex-1 rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-900"
+          />
+          <button
+            type="submit"
+            disabled={savingName || editingName.trim().length < 2}
+            className="min-h-[38px] rounded-xl bg-teal-700 px-3 text-xs font-bold text-white hover:bg-teal-800 disabled:opacity-50"
+          >
+            {savingName ? "Saving..." : "Save Name"}
+          </button>
+        </form>
 
         {/* Linked Handles inside Profile Modal for instant unlink */}
         <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-3">
@@ -1183,6 +1276,7 @@ export function CareRakhoApp() {
       <AuthModal
         open={authModalOpen}
         defaultLanguage={language}
+        telegramBotUsername={systemStatus?.ai.channels?.telegram_bot_username}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleAuthenticated}
       />

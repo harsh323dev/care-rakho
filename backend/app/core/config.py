@@ -36,6 +36,7 @@ class Settings(BaseSettings):
 
     # Optional messaging & voice-call channels (zero-key simulator works without these)
     telegram_bot_token: str = ""
+    telegram_bot_username: str = ""
     whatsapp_token: str = ""
     whatsapp_phone_number_id: str = ""
     whatsapp_verify_token: str = "carerakho-verify"
@@ -99,6 +100,7 @@ class Settings(BaseSettings):
             "rx_vision_label": rx_vision_label,
             "channels": {
                 "telegram_live": bool(self.telegram_bot_token.strip()),
+                "telegram_bot_username": self.telegram_bot_username.strip().lstrip("@"),
                 "whatsapp_live": bool(self.whatsapp_token.strip() and self.whatsapp_phone_number_id.strip()),
                 "voice_call_live": bool(
                     self.twilio_account_sid.strip()

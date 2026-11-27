@@ -1,12 +1,21 @@
 "use client";
 
 import { useState } from "react";
-import { Eye, EyeOff, KeyRound, MessageSquare, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
+  MessageSquare,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
 import { Modal } from "@/components/Modal";
 import type { AppLanguage } from "@/lib/types";
 
 interface AuthPanelProps {
   defaultLanguage: AppLanguage;
+  telegramBotUsername?: string;
   onAuthenticated: (
     token: string,
     user: { id: string; slug: string; display_name: string }
@@ -16,6 +25,7 @@ interface AuthPanelProps {
 
 export function AuthPanel({
   defaultLanguage,
+  telegramBotUsername,
   onAuthenticated,
   onClose,
 }: AuthPanelProps) {
@@ -84,13 +94,10 @@ export function AuthPanel({
       }
       if (data.sent_live_telegram) {
         setInfoMsg(
-          `6-digit PIN sent straight to your Telegram chat (${handle})! Enter it below to sign in.`
+          "Sent! Check your CareRakho Health Bot chat in Telegram for your 6-digit PIN or 1-Tap Login link."
         );
       } else {
-        if (data.pin) setPinCode(data.pin);
-        setInfoMsg(
-          `Generated 6-digit PIN: 🔑 ${data.pin}. Click "Sign In with PIN" below to open your dashboard.`
-        );
+        setInfoMsg(data.message || "PIN requested. Check your messaging app.");
       }
     } finally {
       setSubmitting(false);
@@ -343,8 +350,20 @@ export function AuthPanel({
             </div>
 
             {pinChannel === "telegram" && (
-              <div className="mt-2.5 rounded-xl bg-white/80 px-3 py-2 text-[11px] text-slate-700 ring-1 ring-sky-200/70">
-                <strong>Fastest way:</strong> Send <code className="rounded bg-sky-100 px-1 font-bold text-sky-900">LOGIN</code> in your CareRakho Telegram Bot. Either tap the 1-Tap link it sends, or paste your 6-digit PIN below!
+              <div className="mt-2.5 space-y-2 rounded-xl bg-white/85 px-3 py-2.5 text-[11px] text-slate-700 ring-1 ring-sky-200/70">
+                <p>
+                  <strong>Fastest way:</strong> Open CareRakho Bot in Telegram &amp; tap <strong>Start</strong> (or send <code className="rounded bg-sky-100 px-1 font-bold text-sky-900">LOGIN</code>) to receive your 6-digit PIN + 1-Tap Login link!
+                </p>
+                {telegramBotUsername && (
+                  <a
+                    href={`https://t.me/${telegramBotUsername}?start=login`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3 text-xs font-bold text-white shadow-xs transition hover:bg-sky-700"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" /> Open @{telegramBotUsername} in Telegram (Get PIN)
+                  </a>
+                )}
               </div>
             )}
 
@@ -651,6 +670,7 @@ export function AuthPanel({
 interface AuthModalProps {
   open: boolean;
   defaultLanguage: AppLanguage;
+  telegramBotUsername?: string;
   onClose: () => void;
   onAuthenticated: (
     token: string,
@@ -661,6 +681,7 @@ interface AuthModalProps {
 export function AuthModal({
   open,
   defaultLanguage,
+  telegramBotUsername,
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
@@ -668,6 +689,7 @@ export function AuthModal({
     <Modal open={open} onClose={onClose} className="max-w-md sm:max-w-lg">
       <AuthPanel
         defaultLanguage={defaultLanguage}
+        telegramBotUsername={telegramBotUsername}
         onAuthenticated={onAuthenticated}
         onClose={onClose}
       />

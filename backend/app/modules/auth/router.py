@@ -409,6 +409,12 @@ async def reset_password(
     }
 
 
+class UpdateProfileNameRequest(BaseModel):
+    """Update the signed-in user's display name (and default self CareProfile name)."""
+
+    display_name: str
+
+
 @router.get("/me")
 async def get_current_user(
     authorization: str | None = Header(default=None),
@@ -425,6 +431,48 @@ async def get_current_user(
     user = await db.get(User, str(claims["sub"]))
     if user is None:
         raise HTTPException(status_code=401, detail="User not found.")
+    return {
+        "user": {
+            "id": user.id,
+            "slug": user.slug,
+            "display_name": user.display_name,
+            "preferred_language": user.preferred_language,
+        }
+    }
+
+
+@router.patch("/me")
+async def update_current_user(
+    payload: UpdateProfileNameRequest,
+    authorization: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Update the signed-in user's display name and self profile name."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token.")
+    token = authorization.split(" ", 1)[1].strip()
+    claims = verify_token(token, settings.app_secret_key)
+    if claims is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+    user = await db.get(User, str(claims["sub"]))
+    if user is None:
+        raise HTTPException(status_code=401, detail="User not found.")
+
+    clean_name = payload.display_name.strip()
+    if len(clean_name) < 2:
+        raise HTTPException(status_code=400, detail="Please enter at least 2 characters for your name.")
+
+    user.display_name = clean_name[:120]
+    self_prof = await db.scalar(
+        select(CareProfile).where(
+            CareProfile.owner_user_id == user.id,
+            CareProfile.relationship_label == "Self",
+        )
+    )
+    if self_prof is not None:
+        self_prof.display_name = clean_name[:120]
+    await db.commit()
     return {
         "user": {
             "id": user.id,
@@ -483,6 +531,17 @@ async def request_channel_pin(
                 User.phone_masked.in_(variants)
                 | (User.slug == f"{clean_channel}-{clean_slug_suffix}")
             )
+        )
+
+    # For Telegram: bots cannot message an unlinked @username first (Telegram API requires numeric chat_id).
+    # Require the user to message 'LOGIN' or '/start' in the Telegram Bot if no numeric chat_id is linked yet.
+    if clean_channel == "telegram" and user is None and not raw_handle.lstrip("@").isdigit():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Cannot send PIN to {raw_handle} yet because it hasn't messaged the bot. "
+                "Open CareRakho Health Bot in Telegram and send 'LOGIN' — you will receive your 6-digit PIN & 1-Tap link inside Telegram!"
+            ),
         )
 
     is_new = False
@@ -566,6 +625,24 @@ async def request_channel_pin(
                 ),
                 settings,
             )
+        if not sent_live_telegram:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Could not push PIN to Telegram automatically. "
+                    "Open CareRakho Health Bot on Telegram and send 'LOGIN' directly — the bot will send your 6-digit PIN there!"
+                ),
+            )
+
+        return {
+            "status": "ok",
+            "channel": clean_channel,
+            "sender_handle": clean_handle,
+            "is_new_user": is_new,
+            "sent_live_telegram": True,
+            "message": "6-digit PIN sent directly to your Telegram Bot chat! Check Telegram to view it or tap the 1-Tap Login link.",
+            "pin": None,
+        }
 
     msg = (
         f"Aapka CareRakho Web Login PIN hai: 🔑 {raw_pin} (valid for 15 mins).\n\n"
@@ -576,9 +653,9 @@ async def request_channel_pin(
         "channel": clean_channel,
         "sender_handle": clean_handle,
         "is_new_user": is_new,
-        "sent_live_telegram": sent_live_telegram,
+        "sent_live_telegram": False,
         "message": msg,
-        "pin": raw_pin,
+        "pin": raw_pin if settings.environment != "production" else None,
     }
 
 
