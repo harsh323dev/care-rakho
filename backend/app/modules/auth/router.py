@@ -25,7 +25,9 @@ from app.core.telegram_client import (
     send_telegram_message,
 )
 from app.db.models import (
+    AppSetting,
     CareCircle,
+    CareCircleMembership,
     CareProfile,
     ChannelLink,
     ChannelLoginCode,
@@ -202,6 +204,43 @@ async def register_user(
         resource_id=user.id,
         details={"email": clean_email},
     )
+
+    # Activate any pending CareCircle email invites sent before this user registered
+    pending_row = await db.get(AppSetting, f"pending_invite:{clean_email}")
+    if pending_row is not None and pending_row.value:
+        try:
+            invites = json.loads(pending_row.value)
+        except Exception:
+            invites = []
+        if isinstance(invites, list):
+            for inv in invites:
+                if not isinstance(inv, dict):
+                    continue
+                target_profile_id = str(inv.get("care_profile_id") or "")
+                if not target_profile_id:
+                    continue
+                existing_member = await db.scalar(
+                    select(CareCircleMembership).where(
+                        CareCircleMembership.care_profile_id == target_profile_id,
+                        CareCircleMembership.caregiver_user_id == user.id,
+                    )
+                )
+                if existing_member is None:
+                    db.add(
+                        CareCircleMembership(
+                            circle_id=circle.id,
+                            care_profile_id=target_profile_id,
+                            caregiver_user_id=user.id,
+                            relationship_label=str(inv.get("relationship_label") or "Caregiver"),
+                            can_view_adherence=bool(inv.get("can_view_adherence", True)),
+                            can_receive_alerts=bool(inv.get("can_receive_alerts", True)),
+                            can_verify_rx=bool(inv.get("can_verify_rx", True)),
+                            can_view_documents=bool(inv.get("can_view_documents", False)),
+                            status="active",
+                        )
+                    )
+        await db.delete(pending_row)
+
     await db.commit()
 
     token = _sign_token(user.id, user.slug, settings.app_secret_key)

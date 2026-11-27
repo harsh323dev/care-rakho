@@ -1,13 +1,21 @@
 "use client";
 
 import { useState } from "react";
-import { Check, ClipboardCopy, FileClock, ShieldCheck, ShieldOff, UserPlus, Users } from "lucide-react";
+import { Check, ClipboardCopy, Copy, FileClock, Mail, ShieldCheck, ShieldOff, UserPlus, Users } from "lucide-react";
 import type {
   AppLanguage,
   CaregiverGrant,
   FamilyMemberCard,
   TimelineResponse,
 } from "@/lib/types";
+
+interface InviteResultState {
+  ok: boolean;
+  message: string;
+  emailSent?: boolean;
+  mailtoUrl?: string;
+  inviteText?: string;
+}
 
 interface FamilyTabProps {
   language: AppLanguage;
@@ -29,7 +37,7 @@ interface FamilyTabProps {
     care_profile_id: string;
     caregiver_identifier: string;
     relationship_label: string;
-  }) => Promise<string | null>;
+  }) => Promise<InviteResultState>;
   onUpdateConsent: (
     membershipId: string,
     patch: Partial<
@@ -68,6 +76,9 @@ export function FamilyTab({
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRel, setInviteRel] = useState("Family Caregiver");
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [inviteResult, setInviteResult] = useState<InviteResultState | null>(null);
+  const [inviting, setInviting] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
 
   const selectedMember =
@@ -361,14 +372,20 @@ export function FamilyTab({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (!inviteEmail.trim()) return;
-                const err = await onInviteCaregiver({
-                  care_profile_id: selectedMember.care_profile_id,
-                  caregiver_identifier: inviteEmail.trim(),
-                  relationship_label: inviteRel.trim() || "Family Caregiver",
-                });
-                setFeedback(err || `Caregiver "${inviteEmail.trim()}" granted access.`);
-                if (!err) setInviteEmail("");
+                if (!inviteEmail.trim() || inviting) return;
+                setInviting(true);
+                setInviteResult(null);
+                try {
+                  const res = await onInviteCaregiver({
+                    care_profile_id: selectedMember.care_profile_id,
+                    caregiver_identifier: inviteEmail.trim(),
+                    relationship_label: inviteRel.trim() || "Family Caregiver",
+                  });
+                  setInviteResult(res);
+                  if (res.ok) setInviteEmail("");
+                } finally {
+                  setInviting(false);
+                }
               }}
               className="flex flex-col gap-2 sm:flex-row"
             >
@@ -376,7 +393,7 @@ export function FamilyTab({
                 type="text"
                 value={inviteEmail}
                 onChange={(e) => setInviteEmail(e.target.value)}
-                placeholder="Invite caregiver email or handle"
+                placeholder="Caregiver Gmail / email or handle"
                 className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
               <div className="flex gap-2">
@@ -389,13 +406,58 @@ export function FamilyTab({
                 />
                 <button
                   type="submit"
-                  className="min-h-[40px] shrink-0 rounded-xl bg-teal-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-teal-800"
+                  disabled={inviting || !inviteEmail.trim()}
+                  className="min-h-[40px] shrink-0 rounded-xl bg-teal-700 px-3.5 py-2 text-sm font-bold text-white hover:bg-teal-800 disabled:opacity-50"
                 >
-                  Invite
+                  {inviting ? "Sending..." : "Invite"}
                 </button>
               </div>
             </form>
           </div>
+
+          {inviteResult && (
+            <div
+              className={`mt-3 rounded-2xl border p-3.5 text-xs ${
+                inviteResult.ok && inviteResult.emailSent
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-950"
+                  : inviteResult.ok
+                    ? "border-amber-200 bg-amber-50 text-amber-950"
+                    : "border-rose-200 bg-rose-50 text-rose-900"
+              }`}
+            >
+              <p className="font-semibold">{inviteResult.message}</p>
+              {inviteResult.ok && !inviteResult.emailSent && (
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {inviteResult.mailtoUrl && (
+                    <a
+                      href={inviteResult.mailtoUrl}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-teal-700 px-3 font-bold text-white hover:bg-teal-800"
+                    >
+                      <Mail className="h-3.5 w-3.5" /> Open Gmail / Mail App
+                    </a>
+                  )}
+                  {inviteResult.inviteText && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard?.writeText(inviteResult.inviteText || "");
+                          setCopiedInvite(true);
+                          setTimeout(() => setCopiedInvite(false), 2000);
+                        } catch {
+                          // Ignore clipboard block
+                        }
+                      }}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 font-bold text-slate-800 hover:bg-slate-100"
+                    >
+                      {copiedInvite ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedInvite ? "Copied!" : "Copy Invite Message"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {selectedMember.caregiver_grants.length > 0 && (
           <div className="mt-4 space-y-4">

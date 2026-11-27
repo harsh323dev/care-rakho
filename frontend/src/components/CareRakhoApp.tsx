@@ -512,19 +512,31 @@ export function CareRakhoApp() {
     care_profile_id: string;
     caregiver_identifier: string;
     relationship_label: string;
-  }): Promise<string | null> {
-    if (!activeActorId) return "No active user.";
+  }): Promise<{
+    ok: boolean;
+    message: string;
+    emailSent?: boolean;
+    mailtoUrl?: string;
+    inviteText?: string;
+  }> {
+    if (!activeActorId) return { ok: false, message: "No active user." };
     const res = await fetch("/api/v1/family/caregivers/invite", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ actor_user_id: activeActorId, ...payload }),
     });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      return err.detail || "Could not invite caregiver.";
+      return { ok: false, message: data.detail || "Could not invite caregiver." };
     }
     await loadAll(actorSlugOrId, payload.care_profile_id);
-    return null;
+    return {
+      ok: true,
+      message: data.message || "Invitation processed.",
+      emailSent: Boolean(data.email_sent),
+      mailtoUrl: data.mailto_url || "",
+      inviteText: data.invite_text || "",
+    };
   }
 
   async function handleSimulateChannelMessage(payload: {
@@ -946,11 +958,11 @@ export function CareRakhoApp() {
                   CareRakho
                 </h1>
                 <span className="rounded-full bg-teal-100/80 px-2 py-0.5 text-[11px] font-extrabold text-teal-800">
-                  Family Care Companion
+                  Personal Healthcare
                 </span>
               </div>
               <p className="truncate text-xs font-semibold text-teal-700">
-                अपनों का ख्याल, हर कदम पर • Hindi, Hinglish &amp; English
+                Your Personal Healthcare Companion • अपनों का ख्याल, हर कदम पर
               </p>
             </div>
           </div>
@@ -1085,15 +1097,14 @@ export function CareRakhoApp() {
           <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
             <section className="space-y-4 rounded-[32px] border border-teal-200/80 bg-gradient-to-br from-teal-800 via-teal-700 to-emerald-800 p-6 text-white shadow-xl lg:col-span-6">
               <div className="inline-flex items-center gap-2 rounded-full bg-white/15 px-3 py-1 text-xs font-bold text-teal-50">
-                <ShieldCheck className="h-4 w-4 text-emerald-300" /> Everyday Medicine &amp; Voice Companion
+                <ShieldCheck className="h-4 w-4 text-emerald-300" /> Your Personal Healthcare Companion
               </div>
               <h2 className="text-2xl font-black tracking-tight sm:text-3xl">
-                Never miss or mix up a medicine for the people you love.
+                Your personal medicine &amp; health companion — every single day.
               </h2>
               <p className="text-sm leading-relaxed text-teal-100">
-                Built so parents and elders don&apos;t have to struggle with complicated apps. Ask out loud in Hindi,
-                Hinglish, or English, upload any prescription for automatic safety checks, and stay on track with
-                free Telegram alerts and voice Care Calls.
+                Stay effortlessly on top of your daily medicines, ask questions out loud in Hindi, Hinglish, or
+                English, check prescriptions for allergies or duplicate ingredients, and keep loved ones in the loop.
               </p>
 
               <div className="space-y-3 pt-1">

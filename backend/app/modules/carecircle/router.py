@@ -1,7 +1,9 @@
 """CareCircle multi-patient Family Circle dashboard and consent management routes."""
 
+import json
 import re
 from datetime import UTC, date, datetime
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
@@ -12,10 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.mailer import EmailDeliveryResult, send_caregiver_invite_email
+from app.core.telegram_client import send_telegram_message
 from app.db.models import (
+    AppSetting,
     CareCircle,
     CareCircleMembership,
     CareProfile,
+    ChannelLink,
     DoseEvent,
     PatientAllergy,
     Prescription,
@@ -424,69 +430,212 @@ async def create_family_member(
 async def invite_caregiver(
     payload: InviteCaregiverRequest,
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Grant another registered user consent-scoped CareCircle access to an owned profile."""
+    """Grant caregiver permissions and email/Telegram-notify the invited family member."""
     profile = await db.get(CareProfile, payload.care_profile_id)
     if profile is None or profile.owner_user_id != payload.actor_user_id:
         raise HTTPException(status_code=403, detail="Only the profile owner can grant caregiver access.")
 
+    owner = await db.get(User, profile.owner_user_id)
+    inviter_name = owner.display_name if owner is not None else "CareRakho User"
+    rel_label = payload.relationship_label.strip() or "Family Caregiver"
+    app_url = settings.frontend_public_url.strip() or "https://care-rakho.vercel.app"
+
     ident = payload.caregiver_identifier.strip().lower()
+    if not ident:
+        raise HTTPException(status_code=400, detail="Enter an email address or handle to invite.")
+
     caregiver = await db.scalar(select(User).where(User.slug == ident))
+    target_email: str | None = None
     if caregiver is None:
         cred = await db.scalar(select(UserCredential).where(UserCredential.email == ident))
         if cred is not None:
             caregiver = await db.get(User, cred.user_id)
-    if caregiver is None:
-        raise HTTPException(status_code=404, detail="No registered user found with that email or handle.")
-    if caregiver.id == profile.owner_user_id:
+            target_email = cred.email
+    else:
+        cred = await db.scalar(select(UserCredential).where(UserCredential.user_id == caregiver.id))
+        if cred is not None:
+            target_email = cred.email
+
+    if caregiver is not None and caregiver.id == profile.owner_user_id:
         raise HTTPException(status_code=400, detail="Owner already has full access to their own profile.")
 
-    existing = await db.scalar(
-        select(CareCircleMembership).where(
-            CareCircleMembership.care_profile_id == profile.id,
-            CareCircleMembership.caregiver_user_id == caregiver.id,
-        )
-    )
-    if existing is not None:
-        existing.status = "active"
-        existing.relationship_label = payload.relationship_label.strip() or existing.relationship_label
-        existing.can_view_adherence = payload.can_view_adherence
-        existing.can_receive_alerts = payload.can_receive_alerts
-        existing.can_verify_rx = payload.can_verify_rx
-        existing.can_view_documents = payload.can_view_documents
-        existing.revoked_at = None
-        membership = existing
-    else:
-        circle = await db.scalar(select(CareCircle).order_by(CareCircle.created_at))
-        if circle is None:
-            circle = CareCircle(name="Family CareCircle")
-            db.add(circle)
-            await db.flush()
-        membership = CareCircleMembership(
-            circle_id=circle.id,
-            care_profile_id=profile.id,
-            caregiver_user_id=caregiver.id,
-            relationship_label=payload.relationship_label.strip() or "Caregiver",
-            can_view_adherence=payload.can_view_adherence,
-            can_receive_alerts=payload.can_receive_alerts,
-            can_verify_rx=payload.can_verify_rx,
-            can_view_documents=payload.can_view_documents,
-            status="active",
-        )
-        db.add(membership)
-        await db.flush()
+    if target_email is None and "@" in ident and "." in ident.split("@", 1)[-1]:
+        target_email = ident
 
-    await record_audit_log(
-        db,
-        actor_user_id=payload.actor_user_id,
-        care_profile_id=profile.id,
-        action="caregiver_invited",
-        resource_type="care_circle_membership",
-        resource_id=membership.id,
-        details={"caregiver_user_id": caregiver.id},
-    )
+    if caregiver is None and target_email is None:
+        raise HTTPException(status_code=404, detail="No user found with that handle. Enter a valid email address.")
+
+    membership: CareCircleMembership | None = None
+    telegram_sent = False
+
+    if caregiver is not None:
+        existing = await db.scalar(
+            select(CareCircleMembership).where(
+                CareCircleMembership.care_profile_id == profile.id,
+                CareCircleMembership.caregiver_user_id == caregiver.id,
+            )
+        )
+        if existing is not None:
+            existing.status = "active"
+            existing.relationship_label = rel_label
+            existing.can_view_adherence = payload.can_view_adherence
+            existing.can_receive_alerts = payload.can_receive_alerts
+            existing.can_verify_rx = payload.can_verify_rx
+            existing.can_view_documents = payload.can_view_documents
+            existing.revoked_at = None
+            membership = existing
+        else:
+            circle = await db.scalar(select(CareCircle).order_by(CareCircle.created_at))
+            if circle is None:
+                circle = CareCircle(name="CareCircle")
+                db.add(circle)
+                await db.flush()
+            membership = CareCircleMembership(
+                circle_id=circle.id,
+                care_profile_id=profile.id,
+                caregiver_user_id=caregiver.id,
+                relationship_label=rel_label,
+                can_view_adherence=payload.can_view_adherence,
+                can_receive_alerts=payload.can_receive_alerts,
+                can_verify_rx=payload.can_verify_rx,
+                can_view_documents=payload.can_view_documents,
+                status="active",
+            )
+            db.add(membership)
+            await db.flush()
+
+        tg_link = await db.scalar(
+            select(ChannelLink).where(
+                ChannelLink.user_id == caregiver.id,
+                ChannelLink.channel == "telegram",
+            )
+        )
+        if tg_link is not None:
+            tg_chat = tg_link.sender_handle.replace("tg:", "").strip()
+            if tg_chat.isdigit():
+                telegram_sent = await send_telegram_message(
+                    tg_chat,
+                    (
+                        f"💚 CareCircle Invite: {inviter_name} added you as {rel_label} "
+                        f"for {profile.display_name}. Open {app_url} to view updates."
+                    ),
+                    settings,
+                )
+
+        await record_audit_log(
+            db,
+            actor_user_id=payload.actor_user_id,
+            care_profile_id=profile.id,
+            action="caregiver_invited",
+            resource_type="care_circle_membership",
+            resource_id=membership.id,
+            details={"caregiver_user_id": caregiver.id},
+        )
+    else:
+        # Store pending invite so signing up later with that Gmail/email unlocks CareCircle automatically
+        assert target_email is not None
+        setting_key = f"pending_invite:{target_email}"
+        existing_setting = await db.get(AppSetting, setting_key)
+        pending_items: list[dict[str, object]] = []
+        if existing_setting and existing_setting.value:
+            try:
+                loaded = json.loads(existing_setting.value)
+                if isinstance(loaded, list):
+                    pending_items = [x for x in loaded if isinstance(x, dict)]
+            except Exception:
+                pending_items = []
+        pending_items = [x for x in pending_items if x.get("care_profile_id") != profile.id]
+        pending_items.append(
+            {
+                "care_profile_id": profile.id,
+                "relationship_label": rel_label,
+                "can_view_adherence": payload.can_view_adherence,
+                "can_receive_alerts": payload.can_receive_alerts,
+                "can_verify_rx": payload.can_verify_rx,
+                "can_view_documents": payload.can_view_documents,
+            }
+        )
+        encoded = json.dumps(pending_items)
+        if existing_setting is None:
+            db.add(AppSetting(key=setting_key, value=encoded, updated_at=datetime.now(UTC)))
+        else:
+            existing_setting.value = encoded
+            existing_setting.updated_at = datetime.now(UTC)
+
+        await record_audit_log(
+            db,
+            actor_user_id=payload.actor_user_id,
+            care_profile_id=profile.id,
+            action="caregiver_invite_pending",
+            resource_type="care_profile",
+            resource_id=profile.id,
+            details={"email": target_email},
+        )
+
     await db.commit()
-    return {"membership_id": membership.id, "caregiver_name": caregiver.display_name, "status": "active"}
+
+    mail_res = (
+        await send_caregiver_invite_email(
+            to_email=target_email,
+            inviter_name=inviter_name,
+            patient_name=profile.display_name,
+            relationship_label=rel_label,
+            app_url=app_url,
+            already_registered=caregiver is not None,
+            settings=settings,
+        )
+        if target_email
+        else EmailDeliveryResult(sent=False, provider="none", detail="No email address associated.")
+    )
+
+    invite_subject = f"CareRakho Invite: Help care for {profile.display_name}"
+    invite_text = (
+        f"Namaste! {inviter_name} invited you as {rel_label} on CareRakho for {profile.display_name}. "
+        f"Sign {'in' if caregiver else 'up'} with {target_email or ident} at {app_url}"
+    )
+    mailto_url = (
+        f"mailto:{quote(target_email)}?subject={quote(invite_subject)}&body={quote(invite_text)}"
+        if target_email
+        else ""
+    )
+
+    if mail_res.sent:
+        msg = (
+            f"Access granted and invitation email sent to {target_email}!"
+            if caregiver is not None
+            else f"Invitation email sent to {target_email}! Access will unlock as soon as they sign up."
+        )
+    elif telegram_sent:
+        msg = f"Access granted for {caregiver.display_name if caregiver else ident} and notified via Telegram."
+    elif mail_res.provider == "error" and "403" in mail_res.detail:
+        msg = (
+            f"{'Access granted' if caregiver else 'Invite saved'} for {target_email}, "
+            "but our email sender only allows verified domain recipients right now — tap 'Open Gmail / Mail' below to send it in 1 tap."
+        )
+    elif mail_res.provider == "not_configured":
+        msg = (
+            f"{'Access granted' if caregiver else 'Invite saved'} for {target_email or ident}. "
+            "Automatic email isn't configured on the server yet — tap 'Open Gmail / Mail' below to send the invite right now."
+        )
+    else:
+        msg = (
+            f"{'Access granted' if caregiver else 'Invite saved'} for {target_email or ident}. "
+            "Could not auto-send email — tap 'Open Gmail / Mail' below to send it directly."
+        )
+
+    return {
+        "membership_id": membership.id if membership is not None else None,
+        "caregiver_name": caregiver.display_name if caregiver is not None else (target_email or ident),
+        "status": "active" if caregiver is not None else "pending_signup",
+        "email_sent": mail_res.sent,
+        "delivery_method": mail_res.provider,
+        "telegram_sent": telegram_sent,
+        "message": msg,
+        "invite_text": invite_text,
+        "mailto_url": mailto_url,
+    }
 
 
 @router.post("/profiles/{care_profile_id}/allergies", status_code=status.HTTP_201_CREATED)

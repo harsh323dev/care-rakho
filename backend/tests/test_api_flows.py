@@ -883,3 +883,74 @@ async def test_forgot_password_email_delivery_and_production_honesty(
         app.dependency_overrides[get_settings] = orig_override
 
 
+@pytest.mark.asyncio
+async def test_carecircle_gmail_invite_sends_email_and_auto_links_on_signup(
+    api_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.mailer import EmailDeliveryResult
+
+    owner = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Harsh Owner",
+            "email": "owner-invite@example.com",
+            "password": "password123",
+            "age": 30,
+        },
+    )
+    assert owner.status_code == 201
+    owner_id = owner.json()["user"]["id"]
+    profile_id = owner.json()["care_profile_id"]
+
+    sent_emails: list[dict[str, object]] = []
+
+    async def fake_invite_email(**kwargs: object) -> EmailDeliveryResult:
+        sent_emails.append(dict(kwargs))
+        return EmailDeliveryResult(sent=True, provider="smtp")
+
+    monkeypatch.setattr(
+        "app.modules.carecircle.router.send_caregiver_invite_email",
+        fake_invite_email,
+    )
+
+    invite_res = await api_client.post(
+        "/api/v1/family/caregivers/invite",
+        json={
+            "actor_user_id": owner_id,
+            "care_profile_id": profile_id,
+            "caregiver_identifier": "caregiver-invite@gmail.com",
+            "relationship_label": "Sister",
+        },
+    )
+    assert invite_res.status_code == 201
+    assert invite_res.json()["status"] == "pending_signup"
+    assert invite_res.json()["email_sent"] is True
+    assert len(sent_emails) == 1
+    assert sent_emails[0]["to_email"] == "caregiver-invite@gmail.com"
+    assert sent_emails[0]["already_registered"] is False
+
+    # Later, recipient signs up with that Gmail -> CareCircle access unlocks automatically
+    caregiver_signup = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Invited Sister",
+            "email": "caregiver-invite@gmail.com",
+            "password": "password123",
+            "age": 28,
+        },
+    )
+    assert caregiver_signup.status_code == 201
+    cg_token = caregiver_signup.json()["token"]
+    cg_id = caregiver_signup.json()["user"]["id"]
+
+    overview = await api_client.get(
+        "/api/v1/family/overview",
+        params={"actor_user_id": cg_id},
+        headers={"Authorization": f"Bearer {cg_token}"},
+    )
+    assert overview.status_code == 200
+    assert any(m["care_profile_id"] == profile_id for m in overview.json()["members"])
+
+
+
