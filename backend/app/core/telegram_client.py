@@ -1,10 +1,14 @@
 """Shared Telegram Bot API helpers with PostgreSQL-persisted token & username fallback."""
 
+import logging
+
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.db.models import AppSetting, utc_now
+
+logger = logging.getLogger(__name__)
 
 _RUNTIME_TELEGRAM_TOKEN: str = ""
 _RUNTIME_TELEGRAM_USERNAME: str = ""
@@ -16,7 +20,6 @@ CARERAKHO_REPLY_KEYBOARD: dict[str, object] = {
         [{"text": "🔑 LOGIN (Web PIN)"}, {"text": "🔓 /unlink"}],
     ],
     "resize_keyboard": True,
-    "is_persistent": True,
 }
 
 
@@ -29,13 +32,23 @@ def remember_telegram_token(token: str | None) -> None:
 
 
 async def _upsert_setting(db: AsyncSession, key: str, value: str) -> None:
-    row = await db.get(AppSetting, key)
-    if row is None:
-        db.add(AppSetting(key=key, value=value, updated_at=utc_now()))
-    else:
-        row.value = value
-        row.updated_at = utc_now()
-    await db.flush()
+    """Safely upsert an AppSetting using a savepoint so concurrency never poisons caller tx."""
+    try:
+        async with db.begin_nested():
+            row = await db.get(AppSetting, key)
+            if row is None:
+                db.add(AppSetting(key=key, value=value, updated_at=utc_now()))
+            else:
+                row.value = value
+                row.updated_at = utc_now()
+            await db.flush()
+    except Exception as exc:
+        logger.debug("AppSetting savepoint retry for %s: %s", key, exc)
+        row = await db.get(AppSetting, key)
+        if row is not None:
+            row.value = value
+            row.updated_at = utc_now()
+            await db.flush()
 
 
 async def persist_telegram_username(db: AsyncSession, username: str) -> str:
@@ -56,8 +69,8 @@ async def persist_telegram_token(db: AsyncSession, token: str | None) -> None:
     remember_telegram_token(clean)
     try:
         await _upsert_setting(db, "telegram_bot_token", clean)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Could not persist Telegram token to AppSetting: %s", exc)
 
 
 async def load_persisted_telegram_config(db: AsyncSession) -> None:
@@ -72,8 +85,8 @@ async def load_persisted_telegram_config(db: AsyncSession) -> None:
             uname = await db.get(AppSetting, "telegram_bot_username")
             if uname and uname.value.strip():
                 _RUNTIME_TELEGRAM_USERNAME = uname.value.strip().lstrip("@")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not load persisted Telegram config: %s", exc)
 
 
 def get_effective_telegram_token(settings: Settings, override_token: str | None = None) -> str:
@@ -112,8 +125,7 @@ async def ensure_telegram_bot_metadata(
                             await _upsert_setting(db, "telegram_bot_username", _RUNTIME_TELEGRAM_USERNAME)
 
             if not _COMMANDS_CONFIGURED:
-                _COMMANDS_CONFIGURED = True
-                await client.post(
+                cmd_resp = await client.post(
                     f"https://api.telegram.org/bot{token}/setMyCommands",
                     json={
                         "commands": [
@@ -126,9 +138,48 @@ async def ensure_telegram_bot_metadata(
                         ]
                     },
                 )
-    except Exception:
-        pass
+                if cmd_resp.is_success:
+                    _COMMANDS_CONFIGURED = True
+    except Exception as exc:
+        logger.debug("Telegram getMe/setMyCommands warning: %s", exc)
     return get_effective_telegram_username(settings)
+
+
+async def inspect_telegram_health(
+    settings: Settings,
+    db: AsyncSession | None = None,
+) -> dict[str, object]:
+    """Return non-secret Telegram Bot & Webhook diagnostics for troubleshooting."""
+    if db is not None:
+        await load_persisted_telegram_config(db)
+    token = get_effective_telegram_token(settings)
+    bot_username = get_effective_telegram_username(settings)
+    if not token:
+        return {
+            "has_token": False,
+            "bot_username": bot_username or None,
+            "webhook_ok": False,
+            "hint": "No TELEGRAM_BOT_TOKEN found yet. Set TELEGRAM_BOT_TOKEN in Render OR set Telegram webhook to .../webhook/<BOT_TOKEN> and send /start.",
+        }
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            me_resp = await client.get(f"https://api.telegram.org/bot{token}/getMe")
+            wh_resp = await client.get(f"https://api.telegram.org/bot{token}/getWebhookInfo")
+            me_ok = me_resp.is_success and bool(me_resp.json().get("ok"))
+            wh_result = wh_resp.json().get("result") or {} if wh_resp.is_success else {}
+            wh_url = str(wh_result.get("url") or "")
+            return {
+                "has_token": True,
+                "bot_ok": me_ok,
+                "bot_username": (me_resp.json().get("result") or {}).get("username") if me_ok else bot_username,
+                "webhook_configured": bool(wh_url),
+                "webhook_passes_token": "/webhook/" in wh_url and len(wh_url.split("/webhook/")[-1]) > 5,
+                "pending_update_count": wh_result.get("pending_update_count", 0),
+                "last_error_message": wh_result.get("last_error_message"),
+            }
+    except Exception as exc:
+        return {"has_token": True, "bot_username": bot_username or None, "error": str(exc)}
 
 
 def normalize_channel_handle_variants(channel: str, raw_handle: str) -> list[str]:
@@ -171,19 +222,36 @@ async def send_telegram_message(
     override_token: str | None = None,
     reply_markup: dict[str, object] | None = None,
 ) -> bool:
-    """Send a Telegram message using Bot API if a token is available."""
+    """Send a Telegram message using Bot API, falling back to plain text if reply_markup is rejected."""
     token = get_effective_telegram_token(settings, override_token)
     if not token:
+        logger.warning("Cannot send Telegram reply to %s: bot token is empty", chat_id)
         return False
-    payload: dict[str, object] = {"chat_id": chat_id, "text": text}
+
+    payload: dict[str, object] = {"chat_id": chat_id, "text": text[:4096]}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
+
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 json=payload,
             )
-            return resp.is_success
-    except Exception:
+            if resp.is_success:
+                return True
+
+            logger.warning(
+                "Telegram sendMessage (%s) failed: %s", resp.status_code, resp.text[:300]
+            )
+            # Retry once without reply_markup in case Telegram rejected keyboard payload
+            if reply_markup is not None:
+                plain_resp = await client.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": chat_id, "text": text[:4096]},
+                )
+                return plain_resp.is_success
+            return False
+    except Exception as exc:
+        logger.warning("Telegram sendMessage exception: %s", exc)
         return False

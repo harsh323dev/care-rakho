@@ -806,6 +806,12 @@ async def test_telegram_pin_variants_link_unlink_and_no_unauth_demo_leak(
     status_after = await api_client.get("/api/v1/system/status")
     assert status_after.json()["ai"]["channels"]["telegram_bot_username"] == "carerakho_test_bot"
 
+    # 8. Diagnostic endpoint reports token + bot status without exposing secret token
+    health_res = await api_client.get("/api/v1/channels/telegram/health")
+    assert health_res.status_code == 200
+    assert health_res.json()["has_token"] is True
+    assert health_res.json()["bot_username"] == "carerakho_test_bot"
+
 
 @pytest.mark.asyncio
 async def test_forgot_password_email_delivery_and_production_honesty(

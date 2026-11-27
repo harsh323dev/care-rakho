@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 from datetime import UTC, date, datetime, timedelta
@@ -33,6 +34,7 @@ from app.core.telegram_client import (
     ensure_telegram_bot_metadata,
     get_effective_telegram_token,
     get_effective_telegram_username,
+    inspect_telegram_health,
     normalize_channel_handle_variants,
     persist_telegram_token,
     send_telegram_message,
@@ -56,6 +58,7 @@ from app.modules.carerx.router import _create_pending_rx_from_drafts
 from app.modules.voice.router import execute_voice_turn
 
 router = APIRouter(prefix="/api/v1", tags=["channels"])
+logger = logging.getLogger(__name__)
 
 
 class ReminderDispatchRequest(BaseModel):
@@ -360,8 +363,8 @@ async def _resolve_channel_user_and_profile(
         if first_prof is not None:
             return first_prof, first_prof.owner_user_id, False
 
-    # 3. Auto-onboard new user directly from WhatsApp or Telegram
-    slug = f"{clean_channel}-{clean_slug_suffix or secrets.token_hex(4)}"
+    # 3. Auto-onboard new user directly from WhatsApp or Telegram with guaranteed-unique slug
+    slug = f"{clean_channel}-{clean_slug_suffix or 'user'}-{secrets.token_hex(3)}"
     friendly_name = (display_hint or "").strip() or "CareRakho Friend"
     new_user = User(
         slug=slug,
@@ -1030,6 +1033,15 @@ def _extract_name_update(text: str) -> str | None:
     return None
 
 
+@router.get("/channels/telegram/health")
+async def telegram_health(
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Expose non-secret Telegram Bot & Webhook status so setup issues are caught instantly."""
+    return await inspect_telegram_health(settings, db=db)
+
+
 @router.post("/channels/telegram/webhook")
 @router.post("/channels/telegram/webhook/{bot_token}")
 async def telegram_webhook(
@@ -1042,17 +1054,52 @@ async def telegram_webhook(
 ) -> dict[str, object]:
     """Receive real Telegram Bot updates (text, voice notes, Rx photos) and reply via Bot API."""
     explicit_token = (bot_token or token or "").strip()
-    if explicit_token:
-        await persist_telegram_token(db, explicit_token)
-    effective_token = get_effective_telegram_token(settings, explicit_token)
-    if effective_token:
-        await ensure_telegram_bot_metadata(settings, override_token=effective_token, db=db)
-
     update = await request.json()
     msg = update.get("message") or update.get("edited_message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     if chat_id is None:
         return {"ok": True, "ignored": True}
+
+    effective_token = get_effective_telegram_token(settings, explicit_token)
+    try:
+        if explicit_token:
+            await persist_telegram_token(db, explicit_token)
+            effective_token = get_effective_telegram_token(settings, explicit_token)
+
+        result = await _handle_telegram_message(
+            chat_id=chat_id,
+            msg=msg,
+            care_profile_id=care_profile_id,
+            effective_token=effective_token,
+            db=db,
+            settings=settings,
+        )
+        if effective_token:
+            await ensure_telegram_bot_metadata(settings, override_token=effective_token, db=db)
+            await db.commit()
+        return result
+    except Exception as exc:
+        logger.exception("Telegram webhook error for chat %s: %s", chat_id, exc)
+        await db.rollback()
+        await _send_telegram_reply(
+            chat_id,
+            "Namaste! 🙏 Abhi server par chhota technical error aaya hai. Kripya ek second baad dobara '/start' ya apna sawal bhejein.",
+            settings,
+            override_token=effective_token,
+            reply_markup=None,
+        )
+        return {"ok": True, "recovered_error": str(exc)}
+
+
+async def _handle_telegram_message(
+    *,
+    chat_id: int | str,
+    msg: dict[str, Any],
+    care_profile_id: str | None,
+    effective_token: str,
+    db: AsyncSession,
+    settings: Settings,
+) -> dict[str, object]:
 
     sender = f"tg:{chat_id}"
     msg_from = msg.get("from") or {}
