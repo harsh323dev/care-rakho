@@ -122,8 +122,16 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             "empty stomach",
             "before food",
             "after food",
+            "before meal",
+            "after meal",
             "can i eat",
             "should i eat",
+            "khana kab",
+            "nashta",
+            "nashte",
+            "breakfast",
+            "lunch",
+            "dinner",
             "bhojan",
             "खाना",
             "खा लूं",
@@ -149,11 +157,23 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             "kaunsi dawai",
             "kaun si dawai",
             "kaunsi goli",
+            "kaun si goli",
+            "le rahe",
+            "le rahi",
+            "le raha",
+            "chal rahi",
+            "chal raha",
+            "dawai batao",
+            "goli batao",
+            "meri dawai",
             "leni hai",
             "lenaa hai",
             "aaj ki dawai",
             "which medicine",
             "what medicine",
+            "which meds",
+            "my medicines",
+            "what am i taking",
             "medicines today",
             "today's dose",
             "next dose",
@@ -162,6 +182,10 @@ def parse_intent_deterministically(transcript: str) -> ParsedVoiceIntent:
             "khatam",
             "कौनसी दवाई",
             "कौन सी दवाई",
+            "दवाई ले रहे",
+            "ले रही",
+            "चल रही",
+            "मेरी दवाई",
             "कौनसी गोली",
             "लेनी है",
             "आज की दवाई",
@@ -383,7 +407,7 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
         f"Utterance: {json.dumps(transcript)}"
     )
     try:
-        async with httpx.AsyncClient(timeout=30.0 if not api_key else 12.0) as client:
+        async with httpx.AsyncClient(timeout=4.5) as client:
             if api_key:
                 resp = await client.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -584,8 +608,32 @@ async def answer_patient_query(
 ) -> tuple[str, str, str]:
     """Answer personal schedule/meal/allergy queries deterministically; use LLM for open-ended general health."""
     fallback_en, fallback_hi = build_deterministic_qa_reply(transcript, intent, patient_context)
-    # Never risk LLM hallucination on personal dose schedules, food timing, or allergy lists.
-    if intent in {"ask_schedule", "ask_meal_timing", "ask_profile_health"}:
+    # Never risk LLM latency or hallucination on schedule, meal timing, allergy, or covered common wellness topics.
+    lowered = transcript.lower()
+    if intent in {"ask_schedule", "ask_meal_timing", "ask_profile_health"} or any(
+        k in lowered
+        for k in (
+            "chai",
+            "coffee",
+            "tea",
+            "milk",
+            "doodh",
+            "acidity",
+            "gas",
+            "heartburn",
+            "jalan",
+            "एसिडिटी",
+            "गैस",
+            "neend",
+            "sleep",
+            "insomnia",
+            "नींद",
+            "sugar",
+            "diabetes",
+            "bp",
+            "blood pressure",
+        )
+    ):
         return fallback_en, fallback_hi, "local_patient_context"
 
     api_key = settings.groq_api_key.strip()
@@ -612,7 +660,7 @@ async def answer_patient_query(
     user_prompt = f"Patient: {json.dumps(compact_context)}\nQuestion: {json.dumps(transcript)}"
 
     try:
-        async with httpx.AsyncClient(timeout=45.0 if not api_key else 15.0) as client:
+        async with httpx.AsyncClient(timeout=4.5) as client:
             if api_key:
                 resp = await client.post(
                     "https://api.groq.com/openai/v1/chat/completions",

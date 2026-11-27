@@ -26,14 +26,10 @@ interface VoiceTabProps {
 }
 
 const QUICK_SCENARIOS = [
-  { label: "💊 Aaj kaunsi dawai leni hai?", text: "Aaj kaunsi dawai leni hai?", tone: "teal" },
+  { label: "💊 Aaj kaunsi dawai?", text: "Aap kaun si dawai le rahe hain?", tone: "teal" },
   { label: "🍲 Abhi khana khalu?", text: "Abhi khana khalu?", tone: "teal" },
-  { label: "✓ Haan, subah ki dawai le li", text: "Haan, subah ki dawai le li", tone: "teal" },
-  { label: "⏰ Aaj goli lena bhool gaya", text: "Aaj goli lena bhool gaya", tone: "amber" },
-  { label: "🤔 Shayad baad mein lungi", text: "Shayad baad mein lungi", tone: "slate" },
-  { label: "🚨 Dawai ke baad chakkar aa rahe hain", text: "Dawai lene ke baad chakkar aa rahe hain", tone: "red" },
-  { label: "🌿 Acidity ho toh kya karu?", text: "Acidity ho toh kya karu?", tone: "slate" },
-  { label: "📄 Prescription samjha do", text: "Mujhe ye prescription samjha do", tone: "teal" },
+  { label: "✓ Dawai le li", text: "Haan, subah ki dawai le li", tone: "teal" },
+  { label: "🚨 Chakkar / Emergency", text: "Dawai lene ke baad chakkar aa rahe hain", tone: "red" },
 ] as const;
 
 export function VoiceTab({
@@ -53,12 +49,33 @@ export function VoiceTab({
   const chunksRef = useRef<Blob[]>([]);
 
   function speakOut(text: string) {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
+    if (typeof window === "undefined" || !("speechSynthesis" in window) || !text.trim()) return;
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    if (synth.paused) {
+      synth.resume();
+    }
+    const targetLang = language === "en" ? "en-IN" : "hi-IN";
     const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = language === "en" ? "en-IN" : "hi-IN";
-    utter.rate = 0.95;
-    window.speechSynthesis.speak(utter);
+    utter.lang = targetLang;
+    utter.rate = 1.0;
+
+    const voices = synth.getVoices();
+    const matchedVoice =
+      voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(language === "en" ? "en" : "hi"));
+    if (matchedVoice) {
+      utter.voice = matchedVoice;
+    }
+
+    // Small tick after cancel() prevents Chromium SpeechSynthesis from silently stalling
+    window.setTimeout(() => {
+      try {
+        synth.speak(utter);
+      } catch {
+        // Ignore TTS blocks on restricted browsers
+      }
+    }, 25);
   }
 
   async function handleTextSubmit(textToSend: string) {
@@ -268,10 +285,10 @@ export function VoiceTab({
           </button>
         </form>
 
-        {/* 1-Tap Quick Hinglish Voice Demo Scenarios */}
-        <div className="mt-5 pt-4 border-t border-slate-200/60">
-          <p className="mb-2.5 text-xs font-bold uppercase tracking-wider text-slate-500">
-            1-Tap Quick Voice Demo Chips (Zero-Key &amp; Works Without Mic)
+        {/* Minimal Quick Commands */}
+        <div className="mt-4 pt-3.5 border-t border-slate-200/60">
+          <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            Quick Commands
           </p>
           <div className="flex flex-wrap gap-2">
             {QUICK_SCENARIOS.map((s) => (
@@ -280,12 +297,10 @@ export function VoiceTab({
                 type="button"
                 disabled={busy}
                 onClick={() => handleTextSubmit(s.text)}
-                className={`min-h-[40px] rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition-all hover:-translate-y-0.5 hover:shadow-xs active:translate-y-0 ${
+                className={`min-h-[38px] rounded-xl border px-3 py-1.5 text-xs font-semibold transition-all hover:-translate-y-0.5 hover:shadow-xs active:translate-y-0 ${
                   s.tone === "red"
                     ? "border-rose-200 bg-rose-50 text-rose-900 hover:bg-rose-100"
-                    : s.tone === "amber"
-                      ? "border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100"
-                      : "border-teal-200 bg-teal-50 text-teal-900 hover:bg-teal-100"
+                    : "border-teal-200 bg-teal-50 text-teal-900 hover:bg-teal-100"
                 }`}
               >
                 {s.label}

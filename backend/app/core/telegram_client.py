@@ -17,7 +17,7 @@ _COMMANDS_CONFIGURED: bool = False
 CARERAKHO_REPLY_KEYBOARD: dict[str, object] = {
     "keyboard": [
         [{"text": "💊 Aaj kaunsi dawai?"}, {"text": "🍲 Abhi khana khalu?"}],
-        [{"text": "🔑 LOGIN (Web PIN)"}, {"text": "🔓 /unlink"}],
+        [{"text": "🔑 LOGIN (Web PIN)"}],
     ],
     "resize_keyboard": True,
 }
@@ -113,8 +113,11 @@ async def ensure_telegram_bot_metadata(
     if not token:
         return get_effective_telegram_username(settings)
 
+    if (_RUNTIME_TELEGRAM_USERNAME or settings.telegram_bot_username.strip()) and _COMMANDS_CONFIGURED:
+        return get_effective_telegram_username(settings)
+
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=4.0) as client:
             if not _RUNTIME_TELEGRAM_USERNAME and not settings.telegram_bot_username.strip():
                 me_resp = await client.get(f"https://api.telegram.org/bot{token}/getMe")
                 if me_resp.is_success:

@@ -44,12 +44,15 @@ def normalize_async_db_url(raw_url: str) -> tuple[str, dict[str, object]]:
 settings = get_settings()
 db_url, connect_args = normalize_async_db_url(settings.database_url)
 
-engine = create_async_engine(
-    db_url,
-    echo=False,
-    pool_pre_ping=True,
-    connect_args=connect_args,
-)
+engine_kwargs: dict[str, object] = {
+    "echo": False,
+    "pool_pre_ping": True,
+    "connect_args": connect_args,
+}
+if not db_url.startswith("sqlite"):
+    engine_kwargs["pool_recycle"] = 240
+
+engine = create_async_engine(db_url, **engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,

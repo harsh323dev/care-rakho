@@ -200,6 +200,20 @@ async def test_patient_aware_voice_qa_and_general_health(
     assert schedule_qa.json()["intent"] == "ask_schedule"
     assert "Amlong 5" in schedule_qa.json()["reply_en"] and "Glycomet 500" in schedule_qa.json()["reply_en"]
 
+    # Rapid Hinglish variation ("Aap kaun si dawai le rahe hain") must also resolve deterministically with zero LLM wait
+    rapid_qa = await api_client.post(
+        "/api/v1/voice/turn",
+        data={
+            "care_profile_id": ramesh_profile_id,
+            "actor_user_id": ramesh_id,
+            "transcript": "Aap kaun si dawai le rahe hain",
+        },
+    )
+    assert rapid_qa.status_code == 200
+    assert rapid_qa.json()["intent"] == "ask_schedule"
+    assert rapid_qa.json()["nlu_provider"] == "local_patient_context"
+    assert "Amlong 5" in rapid_qa.json()["reply_en"]
+
     meal_qa = await api_client.post(
         "/api/v1/voice/turn",
         data={

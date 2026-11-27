@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: care-rakho
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install --upgrade pip && pip install .
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DEMO_AUTO_SEED
+        value: "false"
+      - key: FRONTEND_PUBLIC_URL
+        value: https://care-rakho.vercel.app
+      - key: MAIL_FROM
+        value: CareRakho <onboarding@resend.dev>
+      - key: DATABASE_URL
+        sync: false
+      - key: APP_SECRET_KEY
+        generateValue: true
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_USERNAME
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

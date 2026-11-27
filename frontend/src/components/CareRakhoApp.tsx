@@ -63,6 +63,7 @@ export function CareRakhoApp() {
   const [savingName, setSavingName] = useState(false);
   const lastActivityRef = useRef<number>(Date.now());
   const initialRoutedRef = useRef(false);
+  const systemStatusLoadedRef = useRef(false);
 
   const loadAll = useCallback(
     async (
@@ -76,9 +77,12 @@ export function CareRakhoApp() {
         typeof window !== "undefined" ? window.localStorage.getItem("carerakho_token") : null;
       const effectiveToken = tokenOverride !== undefined ? tokenOverride : storedToken;
 
-      const statusRes = await fetch("/api/v1/system/status", { cache: "no-store" });
-      if (statusRes.ok) {
-        setSystemStatus(await statusRes.json());
+      if (!systemStatusLoadedRef.current) {
+        const statusRes = await fetch("/api/v1/system/status", { cache: "no-store" });
+        if (statusRes.ok) {
+          setSystemStatus(await statusRes.json());
+          systemStatusLoadedRef.current = true;
+        }
       }
 
       if (!effectiveToken) {
@@ -264,8 +268,98 @@ export function CareRakhoApp() {
     await loadAll(actorSlugOrId, profileId);
   }
 
+  function buildInstantReply(text: string): VoiceTurnResponse | null {
+    if (!todayData) return null;
+    const lowered = text.trim().toLowerCase();
+    const name = todayData.care_profile.display_name || "Patient";
+    const pending = todayData.doses.filter(
+      (d) => d.status === "scheduled" || d.status === "unconfirmed_intake"
+    );
+    const confirmed = todayData.doses.filter((d) => d.status === "confirmed_intake");
+    const regimens = todayData.active_regimens || [];
+
+    // Instant <1ms answer for schedule ("Aap kaun si dawai le rahe hain", "Aaj kaunsi dawai")
+    if (
+      /(kaun\s*si dawai|le rahe|le rahi|chal rahi|dawai batao|meri dawai|leni hai|which medicine|what medicine|which meds|my medicines|aaj ki dawai)/i.test(
+        lowered
+      )
+    ) {
+      if (!pending.length && !confirmed.length && !regimens.length) {
+        return {
+          transcript: text,
+          stt_provider: "instant_client",
+          nlu_provider: "instant_local_context",
+          intent: "ask_schedule",
+          needs_confirmation: false,
+          is_urgent: false,
+          reply_en: `${name}, you have no active medicines scheduled today. Upload or verify a prescription in Rx Upload.`,
+          reply_hi: `${name} ji, aaj ke liye koi active dawai schedule nahi hai. Rx Upload tab mein parchi add karein.`,
+          candidate_doses: [],
+          urgent_guidance: null,
+        };
+      }
+      const pList = pending.map((d) => `${d.brand_name} (${d.slot_label} ${d.scheduled_time_label}, ${d.timing_instruction})`).join("; ");
+      const medSummary = pList || regimens.map((r) => `${r.brand_name} (${r.timing_instruction})`).join("; ");
+      const doneNote = confirmed.length ? ` Already taken: ${confirmed.map((d) => d.brand_name).join(", ")}.` : "";
+      return {
+        transcript: text,
+        stt_provider: "instant_client",
+        nlu_provider: "instant_local_context",
+        intent: "ask_schedule",
+        needs_confirmation: false,
+        is_urgent: false,
+        reply_en: `${name}'s medicines today: ${medSummary}.${doneNote}`,
+        reply_hi: `${name} ji, aaj ki dawaiyan: ${medSummary}.${doneNote}`,
+        candidate_doses: [],
+        urgent_guidance: null,
+      };
+    }
+
+    // Instant <1ms answer for meal timing ("Abhi khana khalu?")
+    if (/(khana|khalu|kha lu|khali pet|before food|after food|can i eat)/i.test(lowered)) {
+      const beforeFood = pending.filter((d) => /before|empty|khali/i.test(d.timing_instruction));
+      if (beforeFood.length > 0) {
+        const names = beforeFood.map((d) => `${d.brand_name} (${d.slot_label})`).join(", ");
+        return {
+          transcript: text,
+          stt_provider: "instant_client",
+          nlu_provider: "instant_local_context",
+          intent: "ask_meal_timing",
+          needs_confirmation: false,
+          is_urgent: false,
+          reply_en: `${name}, wait before eating: take ${names} before food first, then eat after 20–30 minutes.`,
+          reply_hi: `${name} ji, khana khane se pehle ${names} le lein, phir 20–30 minute baad khana khayein.`,
+          candidate_doses: [],
+          urgent_guidance: null,
+        };
+      }
+      return {
+        transcript: text,
+        stt_provider: "instant_client",
+        nlu_provider: "instant_local_context",
+        intent: "ask_meal_timing",
+        needs_confirmation: false,
+        is_urgent: false,
+        reply_en: `Yes ${name}, you can eat now! No pre-meal medicines are pending.`,
+        reply_hi: `Haan ${name} ji, abhi khana kha sakte hain! Khane se pehle wali koi dawai baaki nahi hai.`,
+        candidate_doses: [],
+        urgent_guidance: null,
+      };
+    }
+
+    return null;
+  }
+
   async function handleVoiceText(text: string): Promise<VoiceTurnResponse | null> {
     if (!activeActorId || !selectedProfileId) return null;
+
+    // 1. Instant <1ms response path for common schedule/meal queries (zero network wait for TTS!)
+    const instant = buildInstantReply(text);
+    if (instant) {
+      setLastVoiceReply(instant);
+      return instant;
+    }
+
     const form = new FormData();
     form.set("care_profile_id", selectedProfileId);
     form.set("actor_user_id", activeActorId);
@@ -280,7 +374,10 @@ export function CareRakhoApp() {
     if (payload.is_urgent && payload.urgent_guidance) {
       setUrgentModal(payload.urgent_guidance);
     }
-    await loadAll(actorSlugOrId, selectedProfileId);
+    // Refresh doses/alerts in background only when state mutated (never block voice output!)
+    if (["confirm_intake", "report_missed", "emergency", "report_symptom"].includes(payload.intent)) {
+      void loadAll(actorSlugOrId, selectedProfileId);
+    }
     return payload;
   }
 
@@ -300,7 +397,9 @@ export function CareRakhoApp() {
     if (payload.is_urgent && payload.urgent_guidance) {
       setUrgentModal(payload.urgent_guidance);
     }
-    await loadAll(actorSlugOrId, selectedProfileId);
+    if (["confirm_intake", "report_missed", "emergency", "report_symptom"].includes(payload.intent)) {
+      void loadAll(actorSlugOrId, selectedProfileId);
+    }
     return payload;
   }
 
