@@ -34,7 +34,7 @@ from app.core.telegram_client import (
     get_effective_telegram_token,
     get_effective_telegram_username,
     normalize_channel_handle_variants,
-    remember_telegram_token,
+    persist_telegram_token,
     send_telegram_message,
 )
 from app.db.models import (
@@ -605,10 +605,10 @@ async def create_channel_link_code(
             expires_at=datetime.now(UTC) + timedelta(minutes=15),
         )
     )
-    await db.commit()
-    bot_username = await ensure_telegram_bot_metadata(settings)
+    bot_username = await ensure_telegram_bot_metadata(settings, db=db)
     if not bot_username:
         bot_username = get_effective_telegram_username(settings)
+    await db.commit()
     deep_link = f"https://t.me/{bot_username}?start=link_{raw_code}" if bot_username else None
     return {
         "link_code": raw_code,
@@ -1043,10 +1043,10 @@ async def telegram_webhook(
     """Receive real Telegram Bot updates (text, voice notes, Rx photos) and reply via Bot API."""
     explicit_token = (bot_token or token or "").strip()
     if explicit_token:
-        remember_telegram_token(explicit_token)
+        await persist_telegram_token(db, explicit_token)
     effective_token = get_effective_telegram_token(settings, explicit_token)
     if effective_token:
-        await ensure_telegram_bot_metadata(settings, override_token=effective_token)
+        await ensure_telegram_bot_metadata(settings, override_token=effective_token, db=db)
 
     update = await request.json()
     msg = update.get("message") or update.get("edited_message") or {}

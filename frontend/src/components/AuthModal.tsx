@@ -42,6 +42,7 @@ export function AuthPanel({
   const [pinChannel, setPinChannel] = useState<"telegram" | "whatsapp">("telegram");
   const [pinHandle, setPinHandle] = useState("");
   const [pinCode, setPinCode] = useState("");
+  const [showAdvancedPush, setShowAdvancedPush] = useState(false);
 
   // Forgot password state
   const [resetRequested, setResetRequested] = useState(false);
@@ -311,65 +312,32 @@ export function AuthPanel({
         </button>
       </div>
 
-      {/* Telegram / WhatsApp PIN Tab */}
+      {/* Telegram / WhatsApp PIN Tab (Simplified 2-Step Flow) */}
       {mode === "pin" && (
         <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
-          <div className="rounded-2xl border border-teal-200/80 bg-gradient-to-r from-sky-50/70 via-teal-50/70 to-emerald-50/50 p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-teal-950">Messaging Channel</span>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPinChannel("telegram");
-                    setError(null);
-                  }}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${
-                    pinChannel === "telegram"
-                      ? "bg-sky-600 text-white shadow-xs"
-                      : "border border-slate-200 bg-white text-slate-700"
-                  }`}
+          <div className="rounded-2xl border border-sky-200/90 bg-gradient-to-br from-sky-50/80 via-teal-50/60 to-white p-4">
+            <div className="space-y-2.5 text-xs text-slate-700">
+              <p className="font-bold text-slate-900">
+                Step 1: Get your 6-digit PIN inside Telegram
+              </p>
+              <p>
+                Open <strong>CareRakho Health Bot</strong> in Telegram &amp; tap <strong>Start</strong> (or send <code className="rounded bg-sky-100 px-1.5 py-0.5 font-mono font-bold text-sky-900">LOGIN</code>). The bot immediately sends your PIN + a 1-Tap Auto-Login link!
+              </p>
+              {telegramBotUsername && (
+                <a
+                  href={`https://t.me/${telegramBotUsername}?start=login`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 text-xs font-bold text-white shadow-sm transition hover:bg-sky-700"
                 >
-                  Telegram 🔵
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPinChannel("whatsapp");
-                    setError(null);
-                  }}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${
-                    pinChannel === "whatsapp"
-                      ? "bg-emerald-700 text-white shadow-xs"
-                      : "border border-slate-200 bg-white text-slate-700"
-                  }`}
-                >
-                  WhatsApp 🟢
-                </button>
-              </div>
+                  <ExternalLink className="h-4 w-4" /> Open @{telegramBotUsername} in Telegram
+                </a>
+              )}
             </div>
 
-            {pinChannel === "telegram" && (
-              <div className="mt-2.5 space-y-2 rounded-xl bg-white/85 px-3 py-2.5 text-[11px] text-slate-700 ring-1 ring-sky-200/70">
-                <p>
-                  <strong>Fastest way:</strong> Open CareRakho Bot in Telegram &amp; tap <strong>Start</strong> (or send <code className="rounded bg-sky-100 px-1 font-bold text-sky-900">LOGIN</code>) to receive your 6-digit PIN + 1-Tap Login link!
-                </p>
-                {telegramBotUsername && (
-                  <a
-                    href={`https://t.me/${telegramBotUsername}?start=login`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-xl bg-sky-600 px-3 text-xs font-bold text-white shadow-xs transition hover:bg-sky-700"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" /> Open @{telegramBotUsername} in Telegram (Get PIN)
-                  </a>
-                )}
-              </div>
-            )}
-
-            <label className="mt-3 block">
-              <span className="text-xs font-semibold text-slate-700">
-                6-Digit PIN (received on {pinChannel === "telegram" ? "Telegram" : "WhatsApp"}) *
+            <label className="mt-4 block border-t border-sky-200/60 pt-3">
+              <span className="text-xs font-bold text-slate-800">
+                Step 2: Enter 6-Digit PIN *
               </span>
               <input
                 type="text"
@@ -379,39 +347,81 @@ export function AuthPanel({
                 value={pinCode}
                 onChange={(e) => setPinCode(e.target.value)}
                 placeholder="e.g. 482910"
-                className={`${inputCls} text-center font-mono text-lg font-bold tracking-widest`}
+                className={`${inputCls} text-center font-mono text-xl font-bold tracking-widest`}
               />
             </label>
 
-            <label className="mt-3 block">
-              <span className="text-xs font-semibold text-slate-700">
-                {pinChannel === "telegram"
-                  ? "Telegram ID or @username (Optional)"
-                  : "WhatsApp Phone Number *"}
-              </span>
-              <div className="mt-1 flex gap-2">
-                <input
-                  type="text"
-                  required={pinChannel === "whatsapp"}
-                  value={pinHandle}
-                  onChange={(e) => setPinHandle(e.target.value)}
-                  placeholder={
-                    pinChannel === "telegram"
-                      ? "Optional: e.g. 925189595 or @username"
-                      : "+91-9876543210"
-                  }
-                  className="flex min-h-[44px] w-full min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
-                />
-                <button
-                  type="button"
-                  disabled={submitting || !pinHandle.trim()}
-                  onClick={handleRequestPin}
-                  className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3 text-xs font-bold text-white shadow-sm transition hover:bg-slate-800 disabled:pointer-events-none disabled:opacity-50"
-                >
-                  <Sparkles className="h-3.5 w-3.5" /> Send PIN
-                </button>
-              </div>
-            </label>
+            <div className="mt-3">
+              <button
+                type="button"
+                onClick={() => setShowAdvancedPush((prev) => !prev)}
+                className="text-[11px] font-semibold text-teal-800 underline hover:text-teal-950"
+              >
+                {showAdvancedPush
+                  ? "Hide Chat ID / WhatsApp options"
+                  : "Already linked before? Push PIN directly to your Telegram ID or WhatsApp"}
+              </button>
+
+              {showAdvancedPush && (
+                <div className="mt-2.5 space-y-2.5 rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-slate-700">Channel</span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPinChannel("telegram");
+                          setError(null);
+                        }}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                          pinChannel === "telegram"
+                            ? "bg-sky-600 text-white"
+                            : "border border-slate-200 bg-slate-50 text-slate-700"
+                        }`}
+                      >
+                        Telegram 🔵
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPinChannel("whatsapp");
+                          setError(null);
+                        }}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                          pinChannel === "whatsapp"
+                            ? "bg-emerald-700 text-white"
+                            : "border border-slate-200 bg-slate-50 text-slate-700"
+                        }`}
+                      >
+                        WhatsApp 🟢
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      required={pinChannel === "whatsapp"}
+                      value={pinHandle}
+                      onChange={(e) => setPinHandle(e.target.value)}
+                      placeholder={
+                        pinChannel === "telegram"
+                          ? "Numeric Telegram ID (or linked @username)"
+                          : "+91-9876543210"
+                      }
+                      className="flex min-h-[40px] w-full min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={submitting || !pinHandle.trim()}
+                      onClick={handleRequestPin}
+                      className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1 rounded-xl bg-slate-900 px-3 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" /> Send PIN
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           <button
@@ -440,7 +450,16 @@ export function AuthPanel({
             />
           </label>
           <label className="block">
-            <span className="text-xs font-semibold text-slate-700">Password *</span>
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-700">Password *</span>
+              <button
+                type="button"
+                onClick={() => switchMode("forgot")}
+                className="text-xs font-semibold text-teal-700 hover:underline"
+              >
+                Forgot password?
+              </button>
+            </div>
             <div className="relative mt-1">
               <input
                 type={showPassword ? "text" : "password"}

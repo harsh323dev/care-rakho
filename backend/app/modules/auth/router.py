@@ -20,6 +20,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.mailer import send_password_reset_email
 from app.core.telegram_client import (
+    load_persisted_telegram_config,
     normalize_channel_handle_variants,
     send_telegram_message,
 )
@@ -490,6 +491,7 @@ async def request_channel_pin(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Generate a 6-digit portal login PIN for a WhatsApp phone or Telegram handle, auto-onboarding if new."""
+    await load_persisted_telegram_config(db)
     raw_handle = payload.sender_handle.strip()
     clean_channel = (
         payload.channel.strip().lower() if payload.channel in {"whatsapp", "telegram"} else "whatsapp"
@@ -711,6 +713,22 @@ async def login_with_channel_pin(
             base_query = base_query.where(ChannelLoginCode.sender_handle.in_(variants))
 
     codes = list((await db.scalars(base_query.order_by(ChannelLoginCode.created_at.desc()))).all())
+
+    # If user typed a handle (e.g. @username) for Telegram whose link didn't record username yet,
+    # also allow verifying against unexpired Telegram PINs so a valid 6-digit PIN from the bot never fails.
+    if not codes and clean_channel == "telegram" and raw_handle:
+        codes = list(
+            (
+                await db.scalars(
+                    select(ChannelLoginCode)
+                    .where(
+                        ChannelLoginCode.channel == "telegram",
+                        ChannelLoginCode.used_at.is_(None),
+                    )
+                    .order_by(ChannelLoginCode.created_at.desc())
+                )
+            ).all()
+        )
 
     now = datetime.now(UTC)
     matched_entry: ChannelLoginCode | None = None

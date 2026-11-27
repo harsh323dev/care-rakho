@@ -1,8 +1,10 @@
-"""Shared Telegram Bot API client helpers with webhook token & bot username discovery."""
+"""Shared Telegram Bot API helpers with PostgreSQL-persisted token & username fallback."""
 
 import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
+from app.db.models import AppSetting, utc_now
 
 _RUNTIME_TELEGRAM_TOKEN: str = ""
 _RUNTIME_TELEGRAM_USERNAME: str = ""
@@ -19,15 +21,53 @@ CARERAKHO_REPLY_KEYBOARD: dict[str, object] = {
 
 
 def remember_telegram_token(token: str | None) -> None:
-    """Cache the latest bot token passed via Telegram webhook URL as fallback when env var is unset."""
+    """Cache the bot token in process memory."""
     global _RUNTIME_TELEGRAM_TOKEN
     clean = (token or "").strip()
     if clean and ":" in clean:
         _RUNTIME_TELEGRAM_TOKEN = clean
 
 
+async def _upsert_setting(db: AsyncSession, key: str, value: str) -> None:
+    row = await db.get(AppSetting, key)
+    if row is None:
+        db.add(AppSetting(key=key, value=value, updated_at=utc_now()))
+    else:
+        row.value = value
+        row.updated_at = utc_now()
+    await db.flush()
+
+
+async def persist_telegram_token(db: AsyncSession, token: str | None) -> None:
+    """Persist bot token to memory and PostgreSQL so Render restarts never lose it."""
+    clean = (token or "").strip()
+    if not clean or ":" not in clean:
+        return
+    remember_telegram_token(clean)
+    try:
+        await _upsert_setting(db, "telegram_bot_token", clean)
+    except Exception:
+        pass
+
+
+async def load_persisted_telegram_config(db: AsyncSession) -> None:
+    """Hydrate in-memory bot token & username cache from PostgreSQL on startup or request."""
+    global _RUNTIME_TELEGRAM_TOKEN, _RUNTIME_TELEGRAM_USERNAME
+    try:
+        if not _RUNTIME_TELEGRAM_TOKEN:
+            tok = await db.get(AppSetting, "telegram_bot_token")
+            if tok and tok.value.strip():
+                _RUNTIME_TELEGRAM_TOKEN = tok.value.strip()
+        if not _RUNTIME_TELEGRAM_USERNAME:
+            uname = await db.get(AppSetting, "telegram_bot_username")
+            if uname and uname.value.strip():
+                _RUNTIME_TELEGRAM_USERNAME = uname.value.strip().lstrip("@")
+    except Exception:
+        pass
+
+
 def get_effective_telegram_token(settings: Settings, override_token: str | None = None) -> str:
-    """Return configured TELEGRAM_BOT_TOKEN, explicit override, or cached webhook token."""
+    """Return configured TELEGRAM_BOT_TOKEN, explicit override, or persisted/cached webhook token."""
     return (override_token or settings.telegram_bot_token or _RUNTIME_TELEGRAM_TOKEN).strip()
 
 
@@ -39,9 +79,13 @@ def get_effective_telegram_username(settings: Settings) -> str:
 async def ensure_telegram_bot_metadata(
     settings: Settings,
     override_token: str | None = None,
+    db: AsyncSession | None = None,
 ) -> str:
-    """Discover bot @username via getMe and register slash commands via setMyCommands once."""
+    """Discover bot @username via getMe, persist to DB, and register slash commands once."""
     global _RUNTIME_TELEGRAM_USERNAME, _COMMANDS_CONFIGURED
+    if db is not None:
+        await load_persisted_telegram_config(db)
+
     token = get_effective_telegram_token(settings, override_token)
     if not token:
         return get_effective_telegram_username(settings)
@@ -54,6 +98,8 @@ async def ensure_telegram_bot_metadata(
                     uname = str((me_resp.json().get("result") or {}).get("username") or "").strip()
                     if uname:
                         _RUNTIME_TELEGRAM_USERNAME = uname.lstrip("@")
+                        if db is not None:
+                            await _upsert_setting(db, "telegram_bot_username", _RUNTIME_TELEGRAM_USERNAME)
 
             if not _COMMANDS_CONFIGURED:
                 _COMMANDS_CONFIGURED = True

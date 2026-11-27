@@ -622,6 +622,25 @@ async def test_telegram_pin_variants_link_unlink_and_no_unauth_demo_leak(
     assert login_pin_only.status_code == 200
     assert login_pin_only.json()["user"]["id"] == tg_user_id
 
+    # Login with mismatched @username handle alongside genuine Telegram PIN still succeeds
+    pin_res_3 = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 99887766},
+                "from": {"id": 99887766, "username": "harsh_tg", "first_name": "Harsh"},
+                "text": "LOGIN",
+            }
+        },
+    )
+    tg_pin_3 = pin_res_3.json()["generated_pin"]
+    login_mismatched_handle = await api_client.post(
+        "/api/v1/auth/channel-pin/login",
+        json={"channel": "telegram", "sender_handle": "@different_alias", "pin": tg_pin_3},
+    )
+    assert login_mismatched_handle.status_code == 200
+    assert login_mismatched_handle.json()["user"]["id"] == tg_user_id
+
     # 3. Register a web account, generate a 6-digit /link code, and bind Telegram to that profile
     reg = await api_client.post(
         "/api/v1/auth/register",

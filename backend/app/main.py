@@ -2,12 +2,17 @@
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.database import AsyncSessionLocal, init_db
-from app.core.telegram_client import ensure_telegram_bot_metadata, get_effective_telegram_token
+from app.core.database import AsyncSessionLocal, get_db, init_db
+from app.core.telegram_client import (
+    ensure_telegram_bot_metadata,
+    get_effective_telegram_token,
+    load_persisted_telegram_config,
+)
 from app.db.seed import purge_demo_data, seed_demo_data
 from app.modules.auth.router import router as auth_router
 from app.modules.carecircle.router import router as carecircle_router
@@ -24,12 +29,12 @@ async def lifespan(_: FastAPI):
     settings = get_settings()
     settings.upload_path()
     await init_db()
-    if settings.demo_auto_seed:
-        async with AsyncSessionLocal() as session:
+    async with AsyncSessionLocal() as session:
+        if settings.demo_auto_seed:
             await seed_demo_data(session)
-    else:
-        async with AsyncSessionLocal() as session:
+        else:
             await purge_demo_data(session)
+        await load_persisted_telegram_config(session)
     yield
 
 
@@ -65,9 +70,9 @@ def create_app() -> FastAPI:
         return {"status": "ok", "service": "carerakho-backend"}
 
     @application.get("/api/v1/system/status", tags=["system"])
-    async def system_status() -> dict[str, object]:
+    async def system_status(db: AsyncSession = Depends(get_db)) -> dict[str, object]:
         """Expose non-secret Dual-Mode AI availability status."""
-        bot_username = await ensure_telegram_bot_metadata(settings)
+        bot_username = await ensure_telegram_bot_metadata(settings, db=db)
         ai = settings.ai_capabilities()
         channels = ai.get("channels")
         if isinstance(channels, dict):

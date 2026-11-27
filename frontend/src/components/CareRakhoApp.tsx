@@ -103,6 +103,13 @@ export function CareRakhoApp() {
       );
 
       if (!familyRes.ok) {
+        if (familyRes.status === 401 && typeof window !== "undefined") {
+          window.localStorage.removeItem("carerakho_token");
+          setAuthToken(null);
+          setFamilyOverview(null);
+        } else {
+          setMagicLinkBanner("Backend server is waking up — please click Sign In again in a few seconds.");
+        }
         setAuthReady(true);
         return;
       }
