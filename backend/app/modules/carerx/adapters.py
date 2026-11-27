@@ -9,6 +9,7 @@ import httpx
 import pymupdf
 
 from app.core.config import Settings
+from app.data.knowledge_base import lookup_pmbi_jan_aushadhi_note
 from app.modules.caresafe.rules import normalize_medicine
 
 RX_EXTRACTION_PROMPT = (
@@ -165,7 +166,9 @@ def _enrich_raw_items(raw_items: list[dict[str, object]]) -> list[ExtractedRegim
                 duration_days=duration_days,
                 confidence_status="uncertain" if uncertain_fields else "high",
                 uncertain_fields=uncertain_fields,
-                jan_aushadhi_note=hit.jan_aushadhi_note if hit else "",
+                jan_aushadhi_note=(
+                    hit.jan_aushadhi_note if hit else lookup_pmbi_jan_aushadhi_note(brand)
+                ),
             )
         )
     return results

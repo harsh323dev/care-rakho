@@ -1055,5 +1055,15 @@ async def test_edit_and_delete_medicine_and_custom_reminder_time(api_client: Asy
     assert rx_after.json()["prescriptions"] == []
 
 
+@pytest.mark.asyncio
+async def test_official_pmbi_jan_aushadhi_catalog_lookup(api_client: AsyncClient) -> None:
+    res = await api_client.get("/api/v1/carerx/jan-aushadhi/search", params={"q": "Paracetamol 650"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total_catalog_items"] >= 2400
+    assert any(item["code"] == 511 and item["mrp"] == 15.47 for item in body["results"])
+
+
+
 
 

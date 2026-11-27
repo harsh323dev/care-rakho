@@ -13,6 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.data.knowledge_base import (
+    load_pmbi_catalog,
+    lookup_pmbi_jan_aushadhi_note,
+    search_pmbi_catalog,
+)
 from app.db.models import (
     AppSetting,
     CareCircleMembership,
@@ -574,7 +579,9 @@ async def create_manual_prescription(
                 duration_days=item.duration_days if course_type == "fixed_duration" else None,
                 confidence_status="high",
                 uncertain_fields=[],
-                jan_aushadhi_note=hit.jan_aushadhi_note if hit else "",
+                jan_aushadhi_note=(
+                    hit.jan_aushadhi_note if hit else lookup_pmbi_jan_aushadhi_note(clean_brand)
+                ),
             )
         )
 
@@ -670,7 +677,7 @@ async def verify_prescription(
             salts,
             hit.purpose_en if hit else "Prescribed medication (verify purpose with doctor).",
             hit.purpose_hi if hit else "Doctor dwara di gayi dawai (pharmacist se verify karein).",
-            hit.jan_aushadhi_note if hit else "",
+            hit.jan_aushadhi_note if hit else lookup_pmbi_jan_aushadhi_note(item.brand_name),
         )
         candidate_safety_inputs.append(
             RegimenSafetyInput(brand_name=item.brand_name, salts=tuple(salts))
@@ -919,7 +926,11 @@ async def update_regimen(
     reg.strength = payload.strength.strip()
     reg.purpose_en = hit.purpose_en if hit else reg.purpose_en
     reg.purpose_hi = hit.purpose_hi if hit else reg.purpose_hi
-    reg.jan_aushadhi_note = hit.jan_aushadhi_note if hit else reg.jan_aushadhi_note
+    reg.jan_aushadhi_note = (
+        hit.jan_aushadhi_note
+        if hit
+        else (lookup_pmbi_jan_aushadhi_note(clean_brand) or reg.jan_aushadhi_note)
+    )
     reg.course_type = course_type
     reg.schedule_slots_json = slots
     reg.timing_instruction = payload.timing_instruction.strip() or "After food"
@@ -1073,3 +1084,17 @@ async def delete_prescription(
     )
     await db.commit()
     return {"deleted": True, "prescription_id": prescription_id}
+
+
+@router.get("/carerx/jan-aushadhi/search")
+async def search_jan_aushadhi_products(
+    q: str = Query(""),
+    limit: int = Query(8, ge=1, le=25),
+) -> dict[str, object]:
+    """Search the official PMBI (janaushadhi.gov.in) Product & MRP dataset."""
+    results = search_pmbi_catalog(q, limit=limit) if q.strip() else []
+    return {
+        "source": "PMBI Official Product & MRP List (janaushadhi.gov.in)",
+        "total_catalog_items": len(load_pmbi_catalog()),
+        "results": results,
+    }

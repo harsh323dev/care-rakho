@@ -164,7 +164,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
         remaining_units=18,
         confidence_status="high",
         uncertain_fields_json=[],
-        jan_aushadhi_note="Jan Aushadhi Amlodipine 5mg ref ~₹4–7 / 10 tabs (verify with pharmacist)",
+        jan_aushadhi_note="PMBI Code #264: Amlodipine Tablets IP 5mg — ₹5.68 / 10's (Official PMBI MRP)",
         is_active=True,
     )
     metformin = MedicationRegimen(
@@ -183,7 +183,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
         remaining_units=36,
         confidence_status="high",
         uncertain_fields_json=[],
-        jan_aushadhi_note="Jan Aushadhi Metformin 500mg ref ~₹7–12 / 10 tabs (verify with pharmacist)",
+        jan_aushadhi_note="PMBI Code #145: Metformin Hydrochloride Tablets IP 500mg — ₹6.81 / 10's (Official PMBI MRP)",
         is_active=True,
     )
     atorva = MedicationRegimen(
@@ -202,7 +202,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
         remaining_units=18,
         confidence_status="high",
         uncertain_fields_json=[],
-        jan_aushadhi_note="Jan Aushadhi Atorvastatin 10mg ref ~₹8–12 / 10 tabs (verify with pharmacist)",
+        jan_aushadhi_note="PMBI Code #266: Atorvastatin Tablets IP 10mg — ₹9.08 / 10's (Official PMBI MRP)",
         is_active=True,
     )
     session.add_all([amlong, metformin, atorva])
@@ -284,7 +284,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
                 remaining_units=10,
                 confidence_status="high",
                 uncertain_fields_json=[],
-                jan_aushadhi_note="Jan Aushadhi Paracetamol 650mg ref ~₹10–14 / 10 tabs (verify with pharmacist)",
+                jan_aushadhi_note="PMBI Code #511: Paracetamol Tablets IP 650 mg — ₹15.47 / 15's (Official PMBI MRP)",
                 is_active=False,
             ),
             MedicationRegimen(
@@ -303,7 +303,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
                 remaining_units=None,
                 confidence_status="uncertain",
                 uncertain_fields_json=["duration_days", "duplicate_paracetamol_check"],
-                jan_aushadhi_note="Jan Aushadhi Paracetamol 650mg ref ~₹10–14 / 10 tabs (verify with pharmacist)",
+                jan_aushadhi_note="PMBI Code #511: Paracetamol Tablets IP 650 mg — ₹15.47 / 15's (Official PMBI MRP)",
                 is_active=False,
             ),
             MedicationRegimen(
@@ -322,7 +322,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
                 remaining_units=None,
                 confidence_status="high",
                 uncertain_fields_json=[],
-                jan_aushadhi_note="Jan Aushadhi Pantoprazole+Domperidone ref ~₹15–22 / 10 caps (verify with pharmacist)",
+                jan_aushadhi_note="PMBI Code #465: Pantoprazole 40mg + Domperidone 30mg Capsules IP — ₹22.69 / 10's (Official PMBI MRP)",
                 is_active=False,
             ),
         ]
@@ -360,7 +360,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
         remaining_units=22,
         confidence_status="high",
         uncertain_fields_json=[],
-        jan_aushadhi_note="Jan Aushadhi Telmisartan 40mg ref ~₹12–18 / 10 tabs (verify with pharmacist)",
+        jan_aushadhi_note="PMBI Code #300: Telmisartan Tablets IP 40mg — ₹12.38 / 10's (Official PMBI MRP)",
         is_active=True,
     )
     session.add(telma)
@@ -411,7 +411,7 @@ async def seed_demo_data(session: AsyncSession) -> None:
         remaining_units=40,
         confidence_status="high",
         uncertain_fields_json=[],
-        jan_aushadhi_note="Jan Aushadhi Levothyroxine 50mcg ref ~₹12–18 / 100 tabs (verify with pharmacist)",
+        jan_aushadhi_note="PMBI Code #1221: Thyroxine Sodium Tablets IP 50mcg — ₹55.65 / 100's Bottle (Official PMBI MRP)",
         is_active=True,
     )
     session.add(thyronorm)
