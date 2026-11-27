@@ -2,6 +2,8 @@
 
 import { useRef, useState } from "react";
 import {
+  Bell,
+  BellRing,
   CheckCircle2,
   HelpCircle,
   Mic,
@@ -9,16 +11,23 @@ import {
   PhoneCall,
   Pill,
   Send,
+  Share2,
   Sparkles,
   Volume2,
   XCircle,
 } from "lucide-react";
+import { speakCareMessage } from "@/lib/careAlerts";
 import type { AppLanguage, DoseEventItem, TodayCareResponse, VoiceTurnResponse } from "@/lib/types";
 
 interface VoiceTabProps {
   language: AppLanguage;
   todayData: TodayCareResponse | null;
   groqEnabled: boolean;
+  notificationsEnabled?: boolean;
+  shareNotice?: string | null;
+  onEnableNotifications?: () => Promise<void>;
+  onTriggerCareCall?: () => void;
+  onShareApp?: () => Promise<void>;
   onVoiceText: (text: string) => Promise<VoiceTurnResponse | null>;
   onVoiceAudio: (blob: Blob) => Promise<VoiceTurnResponse | null>;
   onDoseAction: (doseId: string, action: "confirm" | "miss") => Promise<void>;
@@ -36,6 +45,11 @@ export function VoiceTab({
   language,
   todayData,
   groqEnabled,
+  notificationsEnabled = false,
+  shareNotice,
+  onEnableNotifications,
+  onTriggerCareCall,
+  onShareApp,
   onVoiceText,
   onVoiceAudio,
   onDoseAction,
@@ -49,33 +63,7 @@ export function VoiceTab({
   const chunksRef = useRef<Blob[]>([]);
 
   function speakOut(text: string) {
-    if (typeof window === "undefined" || !("speechSynthesis" in window) || !text.trim()) return;
-    const synth = window.speechSynthesis;
-    synth.cancel();
-    if (synth.paused) {
-      synth.resume();
-    }
-    const targetLang = language === "en" ? "en-IN" : "hi-IN";
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = targetLang;
-    utter.rate = 1.0;
-
-    const voices = synth.getVoices();
-    const matchedVoice =
-      voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(language === "en" ? "en" : "hi"));
-    if (matchedVoice) {
-      utter.voice = matchedVoice;
-    }
-
-    // Small tick after cancel() prevents Chromium SpeechSynthesis from silently stalling
-    window.setTimeout(() => {
-      try {
-        synth.speak(utter);
-      } catch {
-        // Ignore TTS blocks on restricted browsers
-      }
-    }, 25);
+    speakCareMessage(text, language);
   }
 
   async function handleTextSubmit(textToSend: string) {
@@ -160,7 +148,7 @@ export function VoiceTab({
     const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechCtor) {
       setMicHint(
-        "Browser Web Speech unavailable here & GROQ_API_KEY not set — tap any quick Hinglish voice scenario or type below."
+        "Voice microphone is not supported in this browser — tap any quick question or type below."
       );
       return;
     }
@@ -215,12 +203,68 @@ export function VoiceTab({
 
   return (
     <div className="space-y-6">
+      {/* Daily Habit Bar: Free Notifications, Free Care Call & 1-Tap Share */}
+      <section className="rounded-3xl border border-teal-200/80 bg-white p-4 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="text-xs text-slate-600">
+            <span className="font-extrabold text-slate-900">Daily Reminders &amp; Care Call</span>{" "}
+            <span className="hidden sm:inline">• Free voice alarms, notifications &amp; family sharing</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {onEnableNotifications && (
+              <button
+                type="button"
+                onClick={() => void onEnableNotifications()}
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition ${
+                  notificationsEnabled
+                    ? "bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
+                    : "border border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100"
+                }`}
+              >
+                {notificationsEnabled ? (
+                  <>
+                    <BellRing className="h-3.5 w-3.5" /> Reminders On ✓
+                  </>
+                ) : (
+                  <>
+                    <Bell className="h-3.5 w-3.5" /> Enable Notifications
+                  </>
+                )}
+              </button>
+            )}
+            {onTriggerCareCall && (
+              <button
+                type="button"
+                onClick={onTriggerCareCall}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-teal-700 px-3 text-xs font-bold text-white shadow-2xs transition hover:bg-teal-800"
+              >
+                <PhoneCall className="h-3.5 w-3.5" /> Ring Care Call
+              </button>
+            )}
+            {onShareApp && (
+              <button
+                type="button"
+                onClick={() => void onShareApp()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-sky-300 bg-sky-50 px-3 text-xs font-bold text-sky-900 transition hover:bg-sky-100"
+              >
+                <Share2 className="h-3.5 w-3.5" /> Share App
+              </button>
+            )}
+          </div>
+        </div>
+        {shareNotice && (
+          <p className="mt-2 rounded-xl bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-900">
+            {shareNotice}
+          </p>
+        )}
+      </section>
+
       {/* Elderly-First Voice Companion Card */}
       <section className="relative overflow-hidden rounded-[32px] border border-teal-200/90 bg-gradient-to-b from-teal-50/50 via-white to-emerald-50/30 p-6 shadow-md shadow-teal-900/5">
         <div className="flex flex-col items-center text-center">
           <div className="inline-flex items-center gap-1.5 rounded-full bg-teal-100/80 px-3 py-1 text-xs font-bold text-teal-800">
             <Sparkles className="h-3.5 w-3.5 text-teal-600" />
-            <span>AI Voice Healthcare Companion</span>
+            <span>Voice Medicine Assistant</span>
           </div>
 
           <p className="mt-3 text-lg font-bold text-slate-800 sm:text-xl">
@@ -229,7 +273,7 @@ export function VoiceTab({
               : `Namaste ${profileName} ji! Mic dabakar apni bhasha mein bolein.`}
           </p>
           <p className="mt-0.5 text-xs text-slate-500">
-            Hindi • Hinglish • English • Real-time patient schedule context
+            Hindi • Hinglish • English • Instant spoken answers for your medicines
           </p>
 
           <button
@@ -315,8 +359,7 @@ export function VoiceTab({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-[11px] font-bold uppercase tracking-wider text-teal-800">
-                  Heard: &ldquo;{lastVoiceReply.transcript}&rdquo; • Intent:{" "}
-                  <span className="font-extrabold text-teal-900">{lastVoiceReply.intent}</span>
+                  You asked: &ldquo;{lastVoiceReply.transcript}&rdquo;
                 </p>
                 <p className="mt-1.5 text-base font-bold text-slate-900 leading-snug">
                   {language === "en" ? lastVoiceReply.reply_en : lastVoiceReply.reply_hi}
@@ -359,7 +402,7 @@ export function VoiceTab({
                 Today&apos;s Doses (Aaj Ki Dawai)
               </h2>
               <p className="text-xs text-slate-500">
-                Active schedule with deterministic CareSafe guardrails
+                Checked against your allergies &amp; active prescriptions
               </p>
             </div>
           </div>

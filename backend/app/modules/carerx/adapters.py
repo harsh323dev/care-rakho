@@ -320,8 +320,8 @@ async def extract_prescription_content(
             regimens=[],
             extraction_source="key_not_set",
             notice=(
-                "Vision AI key not set (set GROQ_API_KEY, GEMINI_API_KEY, or OLLAMA_BASE_URL for live OCR). "
-                "Your original document was saved safely—add medicines manually below or test the pre-loaded Sample Rx."
+                "Automatic image reading is not set up here — your prescription document was saved "
+                "safely. Please add or confirm the medicines below before activating your daily schedule."
             ),
         )
 

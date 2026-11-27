@@ -938,7 +938,7 @@ async def dispatch_reminder_or_escalate(
     db.add(reminder_ev)
     await db.flush()
 
-    if clean_channel == "telegram" and not should_escalate_call:
+    if clean_channel == "telegram":
         tg_link = await db.scalar(
             select(ChannelLink).where(
                 ChannelLink.care_profile_id == payload.care_profile_id,
@@ -948,7 +948,8 @@ async def dispatch_reminder_or_escalate(
         if tg_link is not None:
             tg_chat = tg_link.sender_handle.replace("tg:", "").strip()
             if tg_chat.isdigit():
-                await _send_telegram_reply(tg_chat, f"⏰ CareRakho Reminder:\n{reminder_text}", settings)
+                prefix = "📞 Urgent Care Call Reminder" if should_escalate_call else "⏰ CareRakho Reminder"
+                await _send_telegram_reply(tg_chat, f"{prefix}:\n{reminder_text}", settings)
 
     call_event_payload = None
     if should_escalate_call:
@@ -956,9 +957,9 @@ async def dispatch_reminder_or_escalate(
             prior_unanswered.status = "escalated_call"
 
         call_script = (
-            f"Namaste {profile.display_name} ji, CareRakho se automated health call hai. "
-            f"Aapne WhatsApp/Telegram reminder ka jawab nahi diya. Kripya apni {med_list} le lein aur "
-            "confirm karne ke liye 1 dabayein ya message bhejein."
+            f"Namaste {profile.display_name} ji, CareRakho se health reminder call hai. "
+            f"Aapki {med_list} lene ka samay ho gaya hai. Kripya apni dawai le lein aur "
+            "confirm karne ke liye Haan Le Li dabayein ya Telegram par reply karein."
         )
         live_called = await _place_twilio_voice_call(profile.emergency_contact, call_script, settings)
         call_ev = ChannelEvent(

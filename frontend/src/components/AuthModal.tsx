@@ -40,8 +40,7 @@ export function AuthPanel({
   const [allergies, setAllergies] = useState("");
   const [emergencyContact, setEmergencyContact] = useState("");
 
-  // Telegram / WhatsApp PIN mode state
-  const [pinChannel, setPinChannel] = useState<"telegram" | "whatsapp">("telegram");
+  // Telegram PIN mode state
   const [pinHandle, setPinHandle] = useState("");
   const [pinCode, setPinCode] = useState("");
   const [showAdvancedPush, setShowAdvancedPush] = useState(false);
@@ -77,9 +76,7 @@ export function AuthPanel({
     const handle = pinHandle.trim();
     if (!handle) {
       setError(
-        pinChannel === "telegram"
-          ? "Enter your Telegram Chat ID (e.g. 925189595) or just message 'LOGIN' directly to the CareRakho bot on Telegram."
-          : "Enter your WhatsApp phone number (e.g. +91-9876543210)."
+        "Enter your Telegram ID (e.g. 925189595) or just message 'LOGIN' directly to the CareRakho bot on Telegram."
       );
       return;
     }
@@ -90,7 +87,7 @@ export function AuthPanel({
       const res = await fetch("/api/v1/auth/channel-pin/request", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel: pinChannel, sender_handle: handle }),
+        body: JSON.stringify({ channel: "telegram", sender_handle: handle }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -102,7 +99,7 @@ export function AuthPanel({
           "Sent! Check your CareRakho Health Bot chat in Telegram for your 6-digit PIN or 1-Tap Login link."
         );
       } else {
-        setInfoMsg(data.message || "PIN requested. Check your messaging app.");
+        setInfoMsg(data.message || "PIN requested. Check your Telegram chat.");
       }
     } finally {
       setSubmitting(false);
@@ -119,17 +116,13 @@ export function AuthPanel({
         const handle = pinHandle.trim();
         const pin = pinCode.trim();
         if (!pin) {
-          setError("Please enter the 6-digit PIN from Telegram or WhatsApp.");
-          return;
-        }
-        if (pinChannel === "whatsapp" && !handle) {
-          setError("Please enter your WhatsApp phone number along with the PIN.");
+          setError("Please enter the 6-digit PIN from CareRakho Bot on Telegram.");
           return;
         }
         const res = await fetch("/api/v1/auth/channel-pin/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ channel: pinChannel, sender_handle: handle, pin }),
+          body: JSON.stringify({ channel: "telegram", sender_handle: handle, pin }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -252,7 +245,7 @@ export function AuthPanel({
           <div>
             <h2 className="text-xl font-extrabold tracking-tight text-slate-900">
               {mode === "pin"
-                ? "Telegram / Chat PIN Login"
+                ? "Quick Telegram Login"
                 : mode === "register"
                   ? "Create CareRakho Account"
                   : mode === "login"
@@ -262,7 +255,7 @@ export function AuthPanel({
             <p className="text-xs text-slate-500">
               {mode === "pin"
                 ? "Type 'LOGIN' in CareRakho Telegram Bot → enter your 6-digit PIN or tap the bot link."
-                : "Salted PBKDF2-SHA256 secured patient & caregiver accounts."}
+                : "Private, PIN-protected family health records."}
             </p>
           </div>
         </div>
@@ -316,7 +309,7 @@ export function AuthPanel({
         </button>
       </div>
 
-      {/* Telegram / WhatsApp PIN Tab (Simplified 2-Step Flow) */}
+      {/* Telegram PIN Tab (Simplified 2-Step Flow) */}
       {mode === "pin" && (
         <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
           <div className="rounded-2xl border border-sky-200/90 bg-gradient-to-br from-sky-50/80 via-teal-50/60 to-white p-4">
@@ -426,56 +419,18 @@ export function AuthPanel({
                 className="text-[11px] font-semibold text-teal-800 underline hover:text-teal-950"
               >
                 {showAdvancedPush
-                  ? "Hide Chat ID / WhatsApp options"
-                  : "Already linked before? Push PIN directly to your Telegram ID or WhatsApp"}
+                  ? "Hide Telegram ID option"
+                  : "Already linked before? Push PIN directly to your Telegram ID"}
               </button>
 
               {showAdvancedPush && (
-                <div className="mt-2.5 space-y-2.5 rounded-xl border border-slate-200 bg-white p-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold text-slate-700">Channel</span>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPinChannel("telegram");
-                          setError(null);
-                        }}
-                        className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
-                          pinChannel === "telegram"
-                            ? "bg-sky-600 text-white"
-                            : "border border-slate-200 bg-slate-50 text-slate-700"
-                        }`}
-                      >
-                        Telegram 🔵
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPinChannel("whatsapp");
-                          setError(null);
-                        }}
-                        className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
-                          pinChannel === "whatsapp"
-                            ? "bg-emerald-700 text-white"
-                            : "border border-slate-200 bg-slate-50 text-slate-700"
-                        }`}
-                      >
-                        WhatsApp 🟢
-                      </button>
-                    </div>
-                  </div>
+                <div className="mt-2.5 space-y-2 rounded-xl border border-slate-200 bg-white p-3">
                   <div className="flex gap-2">
                     <input
                       type="text"
-                      required={pinChannel === "whatsapp"}
                       value={pinHandle}
                       onChange={(e) => setPinHandle(e.target.value)}
-                      placeholder={
-                        pinChannel === "telegram"
-                          ? "Numeric Telegram ID (or linked @username)"
-                          : "+91-9876543210"
-                      }
+                      placeholder="Numeric Telegram ID (or linked @username)"
                       className="flex min-h-[40px] w-full min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
                     />
                     <button

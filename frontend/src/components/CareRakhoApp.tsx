@@ -10,8 +10,11 @@ import {
   LogIn,
   LogOut,
   Mic,
-  Pill,
   PhoneCall,
+  PhoneIncoming,
+  PhoneOff,
+  Pill,
+  Share2,
   ShieldCheck,
   Unlink,
   Users,
@@ -22,6 +25,13 @@ import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
 import { Modal } from "@/components/Modal";
 import { VoiceTab } from "@/components/VoiceTab";
+import {
+  shareCareRakhoInvite,
+  showCareNotification,
+  speakCareMessage,
+  startCareRingtone,
+  stopCareSpeech,
+} from "@/lib/careAlerts";
 import type {
   AppLanguage,
   CaregiverGrant,
@@ -61,6 +71,15 @@ export function CareRakhoApp() {
   const [idleWarningSeconds, setIdleWarningSeconds] = useState<number | null>(null);
   const [editingName, setEditingName] = useState("");
   const [savingName, setSavingName] = useState(false);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [shareNotice, setShareNotice] = useState<string | null>(null);
+  const [activeCareCall, setActiveCareCall] = useState<{
+    active: boolean;
+    script: string;
+    answered: boolean;
+    seconds: number;
+  }>({ active: false, script: "", answered: false, seconds: 0 });
+  const ringtoneStopRef = useRef<(() => void) | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
   const initialRoutedRef = useRef(false);
   const systemStatusLoadedRef = useRef(false);
@@ -509,7 +528,7 @@ export function CareRakhoApp() {
   }
 
   async function handleSimulateChannelMessage(payload: {
-    channel: "whatsapp" | "telegram";
+    channel: "telegram";
     message_type: "text" | "voice_note" | "rx_photo";
     text?: string;
     file?: File;
@@ -535,7 +554,7 @@ export function CareRakhoApp() {
   }
 
   async function handleDispatchChannelReminder(payload: {
-    channel: "whatsapp" | "telegram";
+    channel: "telegram";
     simulate_unanswered: boolean;
   }): Promise<{ status?: string; reminder_text?: string; call_script?: string; error?: string }> {
     if (!activeActorId || !selectedProfileId) return { error: "No active profile." };
@@ -611,6 +630,134 @@ export function CareRakhoApp() {
     );
     await loadAll(actorSlugOrId, selectedProfileId);
   }
+
+  const dismissCareCall = useCallback(() => {
+    ringtoneStopRef.current?.();
+    ringtoneStopRef.current = null;
+    stopCareSpeech();
+    setActiveCareCall({ active: false, script: "", answered: false, seconds: 0 });
+  }, []);
+
+  const triggerFreeCareCall = useCallback(
+    (customScript?: string) => {
+      const pending = (todayData?.doses || []).filter(
+        (d) => d.status === "scheduled" || d.status === "unconfirmed_intake"
+      );
+      const patient =
+        todayData?.care_profile.display_name ||
+        familyOverview?.active_actor?.display_name ||
+        "Friend";
+      const medSummary = pending.length
+        ? pending.map((d) => `${d.brand_name} (${d.timing_instruction})`).join(", ")
+        : "aapki aaj ki scheduled dawai";
+      const script =
+        customScript ||
+        (language === "en"
+          ? `Namaste ${patient}, this is your CareRakho medicine reminder call. Please take ${medSummary} and tap Taken to confirm.`
+          : `Namaste ${patient} ji! CareRakho se aapki dawai yaad dilane ke liye call hai. Kripya ${medSummary} le lein aur Haan Le Li dabayein.`);
+
+      ringtoneStopRef.current?.();
+      ringtoneStopRef.current = startCareRingtone();
+      setActiveCareCall({ active: true, script, answered: false, seconds: 0 });
+    },
+    [todayData, familyOverview, language]
+  );
+
+  const answerCareCall = useCallback(() => {
+    ringtoneStopRef.current?.();
+    ringtoneStopRef.current = null;
+    setActiveCareCall((prev) => {
+      speakCareMessage(prev.script, language);
+      return { ...prev, answered: true };
+    });
+  }, [language]);
+
+  async function handleEnableNotifications() {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      setShareNotice("This browser doesn't support system notifications — Free Care Call rings work right here!");
+      globalThis.setTimeout(() => setShareNotice(null), 4000);
+      return;
+    }
+    const perm =
+      Notification.permission === "granted"
+        ? "granted"
+        : await Notification.requestPermission();
+    if (perm === "granted") {
+      setNotificationsEnabled(true);
+      window.localStorage.setItem("carerakho_notifications_enabled", "1");
+      const patient =
+        todayData?.care_profile.display_name || familyOverview?.active_actor?.display_name || "Friend";
+      showCareNotification(
+        "CareRakho Reminders Active",
+        `Namaste ${patient} ji! Daily medicine alerts and free Care Call reminders are now turned on.`
+      );
+      setShareNotice("Daily notifications turned on! We'll alert you cleanly at dose times.");
+    } else {
+      setNotificationsEnabled(false);
+      window.localStorage.removeItem("carerakho_notifications_enabled");
+      setShareNotice("Notification permission is blocked in browser settings. You can still use Free Care Call & Telegram alerts.");
+    }
+    window.setTimeout(() => setShareNotice(null), 4500);
+  }
+
+  async function handleShareApp() {
+    const result = await shareCareRakhoInvite(systemStatus?.ai.channels?.telegram_bot_username);
+    if (result === "shared") {
+      setShareNotice("Shared! Thanks for spreading CareRakho to your family & friends.");
+    } else if (result === "copied") {
+      setShareNotice("Invite message & link copied — paste it anywhere to share!");
+    } else {
+      setShareNotice("Copy this link to share: " + (typeof window !== "undefined" ? window.location.origin : ""));
+    }
+    window.setTimeout(() => setShareNotice(null), 4000);
+  }
+
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "granted" &&
+      window.localStorage.getItem("carerakho_notifications_enabled") === "1"
+    ) {
+      setNotificationsEnabled(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeCareCall.active || !activeCareCall.answered) return;
+    const id = window.setInterval(() => {
+      setActiveCareCall((prev) => ({ ...prev, seconds: prev.seconds + 1 }));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeCareCall.active, activeCareCall.answered]);
+
+  useEffect(() => {
+    if (!notificationsEnabled || !todayData?.doses.length) return;
+    const checkSchedule = () => {
+      const hour = new Date().getHours();
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const pending = todayData.doses.filter(
+        (d) => d.status === "scheduled" || d.status === "unconfirmed_intake"
+      );
+      for (const dose of pending) {
+        const slot = dose.slot_label.toLowerCase();
+        const dueHour = slot.includes("morning") ? 8 : slot.includes("afternoon") ? 13 : 20;
+        if (hour < dueHour) continue;
+        const firedKey = `carerakho_notified_${todayKey}_${dose.id}`;
+        if (window.localStorage.getItem(firedKey)) continue;
+        window.localStorage.setItem(firedKey, "1");
+        showCareNotification(
+          `Medicine Time: ${dose.brand_name}`,
+          `Namaste ${todayData.care_profile.display_name} ji, it's time for ${dose.brand_name} (${dose.timing_instruction}).`
+        );
+        triggerFreeCareCall();
+        break;
+      }
+    };
+    checkSchedule();
+    const interval = window.setInterval(checkSchedule, 60000);
+    return () => window.clearInterval(interval);
+  }, [notificationsEnabled, todayData, triggerFreeCareCall]);
 
   const handleAuthenticated = useCallback(
     async (
@@ -799,16 +946,24 @@ export function CareRakhoApp() {
                   CareRakho
                 </h1>
                 <span className="rounded-full bg-teal-100/80 px-2 py-0.5 text-[11px] font-extrabold text-teal-800">
-                  Telegram + Voice AI
+                  Family Care Companion
                 </span>
               </div>
               <p className="truncate text-xs font-semibold text-teal-700">
-                अपनों का ख्याल, हर कदम पर • {systemStatus?.ai.stt_label || "Active"}
+                अपनों का ख्याल, हर कदम पर • Hindi, Hinglish &amp; English
               </p>
             </div>
           </div>
 
           <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
+            <button
+              type="button"
+              onClick={() => void handleShareApp()}
+              title="Share CareRakho with family & friends"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3 text-xs font-bold text-sky-900 transition hover:bg-sky-100"
+            >
+              <Share2 className="h-3.5 w-3.5" /> Share
+            </button>
             {/* Language Switcher */}
             <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs font-bold shadow-2xs">
               {(["hinglish", "hi", "en"] as const).map((lang) => (
@@ -915,45 +1070,69 @@ export function CareRakhoApp() {
             {magicLinkBanner}
           </div>
         )}
+        {shareNotice && !isAuthenticated && (
+          <div className="mb-4 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-900">
+            {shareNotice}
+          </div>
+        )}
 
         {!authReady ? (
           <div className="rounded-3xl border border-slate-200 bg-white p-10 text-center text-sm font-semibold text-slate-600 shadow-xs">
             Loading CareRakho...
           </div>
         ) : !isAuthenticated ? (
-          /* Real User Onboarding & Sign-In Landing Experience (Zero Demo Profiles) */
+          /* Everyday Family Onboarding & Viral Share Landing */
           <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
             <section className="space-y-4 rounded-[32px] border border-teal-200/80 bg-gradient-to-br from-teal-800 via-teal-700 to-emerald-800 p-6 text-white shadow-xl lg:col-span-6">
               <div className="inline-flex items-center gap-2 rounded-full bg-white/15 px-3 py-1 text-xs font-bold text-teal-50">
-                <ShieldCheck className="h-4 w-4 text-emerald-300" /> Elderly-First Healthcare Companion
+                <ShieldCheck className="h-4 w-4 text-emerald-300" /> Everyday Medicine &amp; Voice Companion
               </div>
               <h2 className="text-2xl font-black tracking-tight sm:text-3xl">
-                Care for parents via Telegram, Voice &amp; Live Caretaker Logs
+                Never miss or mix up a medicine for the people you love.
               </h2>
               <p className="text-sm leading-relaxed text-teal-100">
-                Elders never need to learn complex apps. They snap a prescription photo or ask in Hindi,
-                Hinglish, or English on Telegram—while caregivers review every logged dose and alert here.
+                Built so parents and elders don&apos;t have to struggle with complicated apps. Ask out loud in Hindi,
+                Hinglish, or English, upload any prescription for automatic safety checks, and stay on track with
+                free Telegram alerts and voice Care Calls.
               </p>
 
-              <div className="space-y-3 pt-2">
+              <div className="space-y-3 pt-1">
                 <div className="rounded-2xl bg-white/10 p-3.5 backdrop-blur-xs">
-                  <p className="text-sm font-bold text-white">1. Message our Telegram Bot</p>
+                  <p className="text-sm font-bold text-white">1. Ask in Your Own Voice</p>
                   <p className="mt-0.5 text-xs text-teal-100">
-                    Send <code className="rounded bg-black/25 px-1.5 font-mono">/start</code>, upload a prescription photo, or send <code className="rounded bg-black/25 px-1.5 font-mono">LOGIN</code> for an instant 1-tap web PIN.
+                    Tap the mic and ask <em>&ldquo;Aaj kaunsi dawai leni hai?&rdquo;</em> or <em>&ldquo;Abhi khana khalu?&rdquo;</em> — CareRakho speaks the answer aloud right away.
                   </p>
                 </div>
                 <div className="rounded-2xl bg-white/10 p-3.5 backdrop-blur-xs">
-                  <p className="text-sm font-bold text-white">2. Deterministic CareSafe Guardrails</p>
+                  <p className="text-sm font-bold text-white">2. Automatic Prescription Safety Checks</p>
                   <p className="mt-0.5 text-xs text-teal-100">
-                    Flags allergy conflicts and duplicate Paracetamol/NSAID salts before any medicine schedule is activated.
+                    Catches allergy conflicts and duplicate medicine ingredients before a new prescription goes into your daily routine.
                   </p>
                 </div>
                 <div className="rounded-2xl bg-white/10 p-3.5 backdrop-blur-xs">
-                  <p className="text-sm font-bold text-white">3. Link or Unlink Any Profile</p>
+                  <p className="text-sm font-bold text-white">3. Free Notifications, Telegram Bot &amp; Care Call</p>
                   <p className="mt-0.5 text-xs text-teal-100">
-                    Connect your registered email profile to your Telegram with <code className="rounded bg-black/25 px-1.5 font-mono">/link &lt;code&gt;</code> or unlink anytime with <code className="rounded bg-black/25 px-1.5 font-mono">/unlink</code>.
+                    Get free daily browser reminders, spoken Care Call rings, and 1-tap Telegram updates shared with family caregivers.
                   </p>
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/20 bg-white/10 p-3.5">
+                <div>
+                  <p className="text-xs font-extrabold text-white">
+                    Caring for parents or grandparents?
+                  </p>
+                  <p className="text-[11px] text-teal-100">
+                    Send this to a friend or relative: &ldquo;Have you checked CareRakho?&rdquo;
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleShareApp()}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-white px-3.5 text-xs font-extrabold text-teal-900 shadow-xs transition hover:bg-teal-50"
+                >
+                  <Share2 className="h-3.5 w-3.5" /> Share Now
+                </button>
               </div>
             </section>
 
@@ -1005,19 +1184,19 @@ export function CareRakhoApp() {
                     </div>
                     <p className="mt-1 text-xs text-teal-100 sm:text-sm">
                       {todayData?.doses.filter((d) => d.status === "confirmed_intake").length ?? 0} of{" "}
-                      {todayData?.doses.length ?? 0} doses confirmed today • CareSafe Protected
+                      {todayData?.doses.length ?? 0} doses taken today • Safety Checks On
                     </p>
                   </div>
                 </div>
 
-                {/* Quick Channel & Emergency Shortcut */}
+                {/* Quick Telegram & Emergency Shortcut */}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setActiveTab("channels")}
                     className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white/20 px-3.5 text-xs font-bold text-white backdrop-blur-md transition hover:bg-white/30"
                   >
-                    <Bot className="h-4 w-4" /> Telegram &amp; Links ({channelLinks.length})
+                    <Bot className="h-4 w-4" /> Telegram &amp; Call ({channelLinks.length})
                   </button>
                   <a
                     href="tel:112"
@@ -1043,15 +1222,15 @@ export function CareRakhoApp() {
                   </p>
                 </div>
                 <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">CareSafe Shield</span>
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Safety Check</span>
                   <p className="text-sm font-extrabold text-emerald-200 flex items-center gap-1">
-                    🛡️ 100% Active
+                    🛡️ Protected
                   </p>
                 </div>
                 <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Linked Channels</span>
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Telegram Alerts</span>
                   <p className="text-sm font-extrabold text-sky-200 flex items-center gap-1">
-                    💬 {channelLinks.length} Connected
+                    💬 {channelLinks.length} Linked
                   </p>
                 </div>
               </div>
@@ -1059,9 +1238,8 @@ export function CareRakhoApp() {
 
             {/* Active Safety Disclaimer */}
             <p className="mb-4 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600 shadow-2xs">
-              <strong>Safety Note:</strong> CareRakho organizes your verified prescriptions and flags
-              CareSafe safety risks. It never diagnoses or changes treatment—always confirm medical
-              decisions with your doctor or pharmacist.
+              <strong>Note:</strong> CareRakho organizes your prescriptions and flags allergy or duplicate
+              medicine risks. Always confirm medical decisions with your doctor or pharmacist.
             </p>
 
             {/* Prompt Telegram users with placeholder name to enter their first name */}
@@ -1115,6 +1293,11 @@ export function CareRakhoApp() {
                 language={language}
                 todayData={todayData}
                 groqEnabled={Boolean(systemStatus?.ai.groq_stt_enabled)}
+                notificationsEnabled={notificationsEnabled}
+                shareNotice={shareNotice}
+                onEnableNotifications={handleEnableNotifications}
+                onTriggerCareCall={() => triggerFreeCareCall()}
+                onShareApp={handleShareApp}
                 onVoiceText={handleVoiceText}
                 onVoiceAudio={handleVoiceAudio}
                 onDoseAction={handleDoseAction}
@@ -1139,11 +1322,15 @@ export function CareRakhoApp() {
                 language={language}
                 patientName={activeMember?.display_name || familyOverview?.active_actor?.display_name || "Patient"}
                 selectedProfileId={selectedProfileId}
+                emergencyContact={todayData?.care_profile.emergency_contact}
+                notificationsEnabled={notificationsEnabled}
                 channelEvents={channelEvents}
                 channelLinks={channelLinks}
                 systemStatus={systemStatus}
                 onSimulateMessage={handleSimulateChannelMessage}
                 onDispatchReminder={handleDispatchChannelReminder}
+                onTriggerCareCall={(script) => triggerFreeCareCall(script)}
+                onEnableNotifications={handleEnableNotifications}
                 onGenerateLinkCode={handleGenerateLinkCode}
                 onUnlinkChannel={handleUnlinkChannel}
                 onRefresh={() => loadAll(actorSlugOrId, selectedProfileId)}
@@ -1261,14 +1448,14 @@ export function CareRakhoApp() {
           </button>
         </form>
 
-        {/* Linked Handles inside Profile Modal for instant unlink */}
+        {/* Linked Telegram inside Profile Modal for instant unlink */}
         <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-3">
           <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-            <Link2 className="h-3.5 w-3.5 text-sky-700" /> Linked Messaging Handles
+            <Link2 className="h-3.5 w-3.5 text-sky-700" /> Linked Telegram Accounts
           </div>
           {channelLinks.length === 0 ? (
             <p className="mt-1.5 text-xs text-slate-500">
-              No Telegram or WhatsApp handles linked yet.
+              No Telegram account linked yet.
             </p>
           ) : (
             <div className="mt-2 space-y-1.5">
@@ -1464,6 +1651,94 @@ export function CareRakhoApp() {
             </div>
           </>
         )}
+      </Modal>
+
+      {/* Free Live Voice Care Call Reminder Modal */}
+      <Modal
+        open={activeCareCall.active}
+        onClose={dismissCareCall}
+        className="max-w-md border-2 border-emerald-500 bg-slate-950 text-white"
+      >
+        <div className="flex flex-col items-center py-2 text-center">
+          <span className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+            {activeCareCall.answered
+              ? `Care Call Active (${activeCareCall.seconds}s)`
+              : "Incoming CareRakho Voice Reminder..."}
+          </span>
+
+          <div className="animate-call-wave relative mt-5 flex h-20 w-20 items-center justify-center rounded-full bg-gradient-to-tr from-emerald-600 to-teal-400 text-white shadow-2xl">
+            <PhoneCall className="h-9 w-9" />
+          </div>
+
+          <h2 className="mt-4 text-xl font-extrabold text-white">
+            CareRakho Medicine Call
+          </h2>
+          <p className="mt-1 text-xs text-slate-300">
+            Free Spoken Reminder • {activeMember?.display_name || "Patient"}
+          </p>
+
+          <div className="mt-5 w-full rounded-2xl bg-white/10 p-3.5 text-xs text-slate-100">
+            <p className="font-medium leading-relaxed">&ldquo;{activeCareCall.script}&rdquo;</p>
+          </div>
+
+          <div className="mt-6 flex w-full items-center justify-around gap-3">
+            {!activeCareCall.answered ? (
+              <>
+                <button
+                  type="button"
+                  onClick={answerCareCall}
+                  className="inline-flex min-h-[52px] flex-1 items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-4 text-sm font-extrabold text-white shadow-lg hover:bg-emerald-500"
+                >
+                  <PhoneIncoming className="h-5 w-5" /> Answer &amp; Listen
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissCareCall}
+                  className="inline-flex min-h-[52px] items-center justify-center gap-2 rounded-2xl bg-rose-600 px-4 text-sm font-bold text-white shadow-lg hover:bg-rose-500"
+                >
+                  <PhoneOff className="h-5 w-5" /> Dismiss
+                </button>
+              </>
+            ) : (
+              <div className="flex w-full flex-col gap-2.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const nextPending = todayData?.doses.find(
+                      (d) => d.status === "scheduled" || d.status === "unconfirmed_intake"
+                    );
+                    if (nextPending) {
+                      await handleDoseAction(nextPending.id, "confirm");
+                    } else {
+                      await handleVoiceText("Haan, dawai le li");
+                    }
+                    dismissCareCall();
+                  }}
+                  className="min-h-[48px] w-full rounded-2xl bg-emerald-600 py-3 text-sm font-extrabold text-white shadow-md hover:bg-emerald-500"
+                >
+                  ✓ Haan, Dawai Le Li (Confirm)
+                </button>
+                <div className="flex gap-2">
+                  {todayData?.care_profile.emergency_contact && (
+                    <a
+                      href={`tel:${todayData.care_profile.emergency_contact}`}
+                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-3 text-xs font-bold text-white hover:bg-teal-600"
+                    >
+                      <PhoneCall className="h-4 w-4" /> Call Family
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={dismissCareCall}
+                    className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 text-xs font-bold text-white hover:bg-rose-500"
+                  >
+                    <PhoneOff className="h-4 w-4" /> End Call
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       </Modal>
     </div>
   );

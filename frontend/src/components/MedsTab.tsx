@@ -94,6 +94,14 @@ export function MedsTab({
     e.target.value = "";
   }
 
+  function formatRxSource(src: string): string {
+    if (!src) return "Saved Record";
+    const lower = src.toLowerCase();
+    if (lower.includes("telegram")) return "Telegram Upload";
+    if (lower.includes("manual")) return "Added Manually";
+    return "Prescription Scan";
+  }
+
   return (
     <div className="space-y-6">
       {isFirstRun && (
@@ -112,9 +120,9 @@ export function MedsTab({
       <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
-            <h2 className="text-xl font-bold text-slate-900">CareRx — Prescriptions & Safety</h2>
+            <h2 className="text-xl font-bold text-slate-900">Prescriptions &amp; Safety Checks</h2>
             <p className="text-sm text-slate-600">
-              Original documents are preserved. Uncertain extractions stay locked until verified.
+              Original prescriptions stay saved. Review and confirm medicines before your daily reminders start.
             </p>
           </div>
           {canVerifyRx && (
@@ -237,7 +245,7 @@ export function MedsTab({
         {canVerifyRx && (
           <p className="mt-4 flex items-center gap-2 rounded-2xl border border-teal-100 bg-teal-50/50 px-3.5 py-2.5 text-xs font-medium text-teal-900">
             <ShieldAlert className="h-4 w-4 shrink-0 text-teal-700" />
-            Every uploaded prescription photo or manual entry is automatically checked against your allergies and active medicines by CareSafe before activation.
+            Every uploaded prescription photo or manual entry is automatically checked against your allergies and active medicines before activation.
           </p>
         )}
 
@@ -285,7 +293,7 @@ export function MedsTab({
                     </a>
                   )}
                 </div>
-                <span className="text-xs text-slate-500">Source: {rx.extraction_source}</span>
+                <span className="text-xs text-slate-500">{formatRxSource(rx.extraction_source)}</span>
               </div>
 
               {/* Pre-verification CareSafe Warnings */}

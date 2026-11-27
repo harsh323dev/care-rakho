@@ -353,8 +353,8 @@ async def transcribe_audio_bytes(
             provider="key_not_set",
             key_configured=False,
             notice=(
-                "GROQ_API_KEY not set — browser Speech Recognition or quick Hinglish voice "
-                "scenarios work without any key. Add GROQ_API_KEY to enable server Whisper STT."
+                "Voice microphone transcription is unavailable here right now — please tap a quick "
+                "question or type below."
             ),
         )
 
@@ -376,12 +376,12 @@ async def transcribe_audio_bytes(
                 provider="groq_whisper_large_v3_turbo",
                 key_configured=True,
             )
-    except Exception as exc:
+    except Exception:
         return TranscriptionResult(
             transcript="",
             provider="groq_error_fallback",
             key_configured=True,
-            notice=f"Cloud Whisper unavailable ({type(exc).__name__}); please use browser mic or text input.",
+            notice="Could not hear audio clearly just now — please try again, tap a quick question, or type below.",
         )
 
 
