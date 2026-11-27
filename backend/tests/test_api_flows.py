@@ -545,3 +545,185 @@ async def test_channel_pin_request_and_login_and_auto_onboard(
     assert len(sim_data["generated_pin"]) == 6
     assert "Web Login PIN" in sim_data["reply_hi"]
 
+
+@pytest.mark.asyncio
+async def test_telegram_pin_variants_link_unlink_and_no_unauth_demo_leak(
+    api_client: AsyncClient,
+) -> None:
+    # 1. Unauthenticated overview with no actor_user_id must NOT expose demo profiles
+    unauth = await api_client.get("/api/v1/family/overview")
+    assert unauth.status_code == 200
+    assert unauth.json()["active_actor"] is None
+    assert unauth.json()["members"] == []
+
+    # 2. Telegram /start + LOGIN from personal chat creates profile & sends PIN + 1-tap URL
+    start_res = await api_client.post(
+        "/api/v1/channels/telegram/webhook/925189595:fake-test-token",
+        json={
+            "message": {
+                "chat": {"id": 99887766},
+                "from": {"id": 99887766, "username": "harsh_tg", "first_name": "Harsh"},
+                "text": "/start",
+            }
+        },
+    )
+    assert start_res.status_code == 200
+    assert "Harsh" in start_res.json()["reply"]
+
+    pin_res = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 99887766},
+                "from": {"id": 99887766, "username": "harsh_tg", "first_name": "Harsh"},
+                "text": "LOGIN",
+            }
+        },
+    )
+    assert pin_res.status_code == 200
+    tg_pin_1 = pin_res.json()["generated_pin"]
+    assert len(tg_pin_1) == 6
+    assert "pin=" in pin_res.json()["reply"]
+
+    # Login with bare numeric chat ID (without tg:) succeeds
+    login_bare = await api_client.post(
+        "/api/v1/auth/channel-pin/login",
+        json={"channel": "telegram", "sender_handle": "99887766", "pin": tg_pin_1},
+    )
+    assert login_bare.status_code == 200
+    tg_user_id = login_bare.json()["user"]["id"]
+
+    # Request second PIN and log in with empty sender_handle (PIN-only)
+    pin_res_2 = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 99887766},
+                "from": {"id": 99887766, "username": "harsh_tg", "first_name": "Harsh"},
+                "text": "LOGIN",
+            }
+        },
+    )
+    tg_pin_2 = pin_res_2.json()["generated_pin"]
+    login_pin_only = await api_client.post(
+        "/api/v1/auth/channel-pin/login",
+        json={"channel": "telegram", "sender_handle": "", "pin": tg_pin_2},
+    )
+    assert login_pin_only.status_code == 200
+    assert login_pin_only.json()["user"]["id"] == tg_user_id
+
+    # 3. Register a web account, generate a 6-digit /link code, and bind Telegram to that profile
+    reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Harsh Main",
+            "email": "harsh.link@example.com",
+            "password": "password123",
+            "age": 30,
+        },
+    )
+    assert reg.status_code == 201
+    main_user_id = reg.json()["user"]["id"]
+    main_profile_id = reg.json()["care_profile_id"]
+
+    link_code_res = await api_client.post(
+        "/api/v1/channels/links/code",
+        json={
+            "actor_user_id": main_user_id,
+            "care_profile_id": main_profile_id,
+            "channel": "telegram",
+        },
+    )
+    assert link_code_res.status_code == 200
+    link_code = link_code_res.json()["link_code"]
+
+    link_cmd = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 99887766},
+                "from": {"id": 99887766, "username": "harsh_tg", "first_name": "Harsh"},
+                "text": f"/link {link_code}",
+            }
+        },
+    )
+    assert link_cmd.status_code == 200
+    assert link_cmd.json()["status"] == "linked"
+    assert link_cmd.json()["care_profile_id"] == main_profile_id
+
+    links_list = await api_client.get(
+        "/api/v1/channels/links", params={"actor_user_id": main_user_id}
+    )
+    assert links_list.status_code == 200
+    assert len(links_list.json()["links"]) == 1
+    link_id = links_list.json()["links"][0]["id"]
+
+    # 4. Unlink via API deletes link cleanly
+    unlink_api = await api_client.delete(
+        f"/api/v1/channels/links/{link_id}", params={"actor_user_id": main_user_id}
+    )
+    assert unlink_api.status_code == 200
+    assert unlink_api.json()["status"] == "unlinked"
+
+    links_after = await api_client.get(
+        "/api/v1/channels/links", params={"actor_user_id": main_user_id}
+    )
+    assert links_after.json()["links"] == []
+
+
+@pytest.mark.asyncio
+async def test_forgot_password_email_delivery_and_production_honesty(
+    api_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.mailer import EmailDeliveryResult
+
+    reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Email Test User",
+            "email": "mailer@example.com",
+            "password": "secret123",
+            "age": 40,
+        },
+    )
+    assert reg.status_code == 201
+
+    async def fake_send_ok(to_email: str, reset_code: str, settings: object) -> EmailDeliveryResult:
+        return EmailDeliveryResult(sent=True, provider="resend")
+
+    monkeypatch.setattr("app.modules.auth.router.send_password_reset_email", fake_send_ok)
+    sent_res = await api_client.post(
+        "/api/v1/auth/forgot-password",
+        json={"email": "mailer@example.com"},
+    )
+    assert sent_res.status_code == 200
+    assert sent_res.json()["email_sent"] is True
+    assert sent_res.json()["delivery_method"] == "resend"
+    assert sent_res.json()["prototype_reset_code"] is None
+
+    # In production without Resend/SMTP, endpoint must honestly report 503 instead of silent failure
+    async def fake_not_configured(
+        to_email: str, reset_code: str, settings: object
+    ) -> EmailDeliveryResult:
+        return EmailDeliveryResult(sent=False, provider="not_configured")
+
+    monkeypatch.setattr("app.modules.auth.router.send_password_reset_email", fake_not_configured)
+    from app.core.config import get_settings
+
+    # Temporarily override dependency to simulate production mode
+    app = api_client._transport.app  # type: ignore[attr-defined]
+    orig_override = app.dependency_overrides[get_settings]
+    prod_settings = orig_override().model_copy(update={"environment": "production"})
+    app.dependency_overrides[get_settings] = lambda: prod_settings
+    try:
+        prod_res = await api_client.post(
+            "/api/v1/auth/forgot-password",
+            json={"email": "mailer@example.com"},
+        )
+        assert prod_res.status_code == 503
+        assert "RESEND_API_KEY" in prod_res.json()["detail"]
+    finally:
+        app.dependency_overrides[get_settings] = orig_override
+
+

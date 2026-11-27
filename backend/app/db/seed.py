@@ -2,7 +2,7 @@
 
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -10,12 +10,19 @@ from app.db.models import (
     CareCircle,
     CareCircleMembership,
     CareProfile,
+    ChannelEvent,
+    ChannelLink,
+    ChannelLoginCode,
+    Document,
     DoseEvent,
     MedicationRegimen,
+    PasswordResetToken,
     PatientAllergy,
     Prescription,
     SafetyAlert,
+    SymptomLog,
     User,
+    UserCredential,
 )
 
 
@@ -452,4 +459,68 @@ async def seed_demo_data(session: AsyncSession) -> None:
         )
     )
 
+    await session.commit()
+
+
+async def purge_demo_data(session: AsyncSession) -> None:
+    """Remove synthetic Sharma demo profiles/users when running in real production mode."""
+    demo_users = list(
+        (await session.scalars(select(User).where(User.slug.in_(["ramesh", "sunita", "priya"])))).all()
+    )
+    if not demo_users:
+        return
+
+    demo_user_ids = [u.id for u in demo_users]
+    demo_profiles = list(
+        (
+            await session.scalars(
+                select(CareProfile).where(
+                    CareProfile.owner_user_id.in_(demo_user_ids)
+                    | CareProfile.slug.in_(["ramesh", "sunita", "priya"])
+                )
+            )
+        ).all()
+    )
+    demo_profile_ids = [p.id for p in demo_profiles]
+
+    if demo_profile_ids:
+        await session.execute(delete(DoseEvent).where(DoseEvent.care_profile_id.in_(demo_profile_ids)))
+        await session.execute(
+            delete(MedicationRegimen).where(MedicationRegimen.care_profile_id.in_(demo_profile_ids))
+        )
+        await session.execute(
+            delete(Prescription).where(
+                Prescription.care_profile_id.in_(demo_profile_ids)
+                | Prescription.verified_by_user_id.in_(demo_user_ids)
+            )
+        )
+        await session.execute(
+            delete(Document).where(
+                Document.care_profile_id.in_(demo_profile_ids)
+                | Document.uploaded_by_user_id.in_(demo_user_ids)
+            )
+        )
+        await session.execute(delete(SafetyAlert).where(SafetyAlert.care_profile_id.in_(demo_profile_ids)))
+        await session.execute(delete(SymptomLog).where(SymptomLog.care_profile_id.in_(demo_profile_ids)))
+        await session.execute(delete(PatientAllergy).where(PatientAllergy.care_profile_id.in_(demo_profile_ids)))
+        await session.execute(delete(ChannelEvent).where(ChannelEvent.care_profile_id.in_(demo_profile_ids)))
+        await session.execute(
+            delete(ChannelLink).where(
+                ChannelLink.care_profile_id.in_(demo_profile_ids)
+                | ChannelLink.user_id.in_(demo_user_ids)
+            )
+        )
+        await session.execute(
+            delete(CareCircleMembership).where(
+                CareCircleMembership.care_profile_id.in_(demo_profile_ids)
+                | CareCircleMembership.caregiver_user_id.in_(demo_user_ids)
+            )
+        )
+        await session.execute(delete(CareProfile).where(CareProfile.id.in_(demo_profile_ids)))
+
+    await session.execute(delete(ChannelLoginCode).where(ChannelLoginCode.user_id.in_(demo_user_ids)))
+    await session.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id.in_(demo_user_ids)))
+    await session.execute(delete(UserCredential).where(UserCredential.user_id.in_(demo_user_ids)))
+    await session.execute(delete(AuditLog).where(AuditLog.actor_user_id.in_(demo_user_ids)))
+    await session.execute(delete(User).where(User.id.in_(demo_user_ids)))
     await session.commit()

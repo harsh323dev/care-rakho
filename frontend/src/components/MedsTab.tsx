@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, FileUp, Phone, PlusCircle, ShieldAlert, Sparkles } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FileUp, Phone, PlusCircle, ShieldAlert } from "lucide-react";
 import type { AppLanguage, PrescriptionItem, PrescriptionRegimen } from "@/lib/types";
 
 interface MedsTabProps {
@@ -10,7 +10,6 @@ interface MedsTabProps {
   canVerifyRx: boolean;
   isFirstRun?: boolean;
   onUploadFile: (file: File) => Promise<string | null>;
-  onLoadSample: (scenario: "allergy_conflict" | "duplicate_paracetamol") => Promise<void>;
   onCreateManualRx: (payload: {
     doctor_name: string;
     brand_name: string;
@@ -42,7 +41,6 @@ export function MedsTab({
   canVerifyRx,
   isFirstRun = false,
   onUploadFile,
-  onLoadSample,
   onCreateManualRx,
   onVerifyPrescription,
 }: MedsTabProps) {
@@ -237,25 +235,10 @@ export function MedsTab({
         )}
 
         {canVerifyRx && (
-          <div className="mt-4 flex flex-wrap items-center gap-2">
-            <span className="text-sm font-semibold text-slate-600">
-              Test CareSafe Scenarios:
-            </span>
-            <button
-              type="button"
-              onClick={() => onLoadSample("allergy_conflict")}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-sm font-semibold text-rose-900 hover:bg-rose-100"
-            >
-              <Sparkles className="h-4 w-4" /> Sample Rx: Penicillin Allergy Conflict
-            </button>
-            <button
-              type="button"
-              onClick={() => onLoadSample("duplicate_paracetamol")}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-900 hover:bg-amber-100"
-            >
-              <Sparkles className="h-4 w-4" /> Sample Rx: Duplicate Paracetamol
-            </button>
-          </div>
+          <p className="mt-4 flex items-center gap-2 rounded-2xl border border-teal-100 bg-teal-50/50 px-3.5 py-2.5 text-xs font-medium text-teal-900">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-teal-700" />
+            Every uploaded prescription photo or manual entry is automatically checked against your allergies and active medicines by CareSafe before activation.
+          </p>
         )}
 
         {uploadNotice && (

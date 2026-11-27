@@ -14,6 +14,8 @@ export interface SystemStatus {
       telegram_live: boolean;
       whatsapp_live: boolean;
       voice_call_live: boolean;
+      email_live?: boolean;
+      email_provider?: string;
       mcp_enabled: boolean;
     };
   };
@@ -30,6 +32,17 @@ export interface ChannelEventItem {
   response_text: string;
   escalation_level: number;
   status: string;
+  created_at: string;
+}
+
+export interface ChannelLinkItem {
+  id: string;
+  channel: "telegram" | "whatsapp" | string;
+  sender_handle: string;
+  external_username?: string | null;
+  display_label: string;
+  care_profile_id: string;
+  care_profile_name: string;
   created_at: string;
 }
 

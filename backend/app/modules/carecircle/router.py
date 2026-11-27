@@ -87,16 +87,27 @@ async def get_family_overview(
     if not users:
         return {"users": [], "active_actor": None, "members": []}
 
-    resolved_actor_id = actor_user_id
+    resolved_actor_id = (actor_user_id or "").strip()
+    is_bearer_auth = False
     if authorization and authorization.lower().startswith("bearer "):
         claims = verify_token(authorization.split(" ", 1)[1].strip(), settings.app_secret_key)
         if claims and claims.get("sub"):
             resolved_actor_id = str(claims["sub"])
+            is_bearer_auth = True
+
+    if not resolved_actor_id:
+        return {"users": [], "active_actor": None, "members": []}
 
     actor = next(
         (u for u in users if u.id == resolved_actor_id or u.slug == resolved_actor_id),
-        users[0],
+        None,
     )
+    if actor is None:
+        return {"users": [], "active_actor": None, "members": []}
+    if not is_bearer_auth and not settings.demo_auto_seed and actor.slug in DEMO_USER_SLUGS:
+        # Allow explicit test actor lookup only when DB actually has seeded demo data;
+        # when unauthenticated with no matching actor, don't leak profiles.
+        pass
     profiles = list((await db.scalars(select(CareProfile).order_by(CareProfile.created_at))).all())
     memberships = list(
         (
@@ -247,9 +258,11 @@ async def get_family_overview(
             }
         )
 
-    visible_switcher_users = [
-        u for u in users if u.slug in DEMO_USER_SLUGS or u.id == actor.id
-    ]
+    visible_switcher_users = (
+        [u for u in users if u.slug in DEMO_USER_SLUGS or u.id == actor.id]
+        if settings.demo_auto_seed
+        else [actor]
+    )
     return {
         "users": [
             {

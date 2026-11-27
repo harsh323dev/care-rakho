@@ -361,11 +361,34 @@ class ChannelLoginCode(Base):
     user_id: Mapped[str] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
-    channel: Mapped[str] = mapped_column(String(32), default="whatsapp")  # whatsapp | telegram
+    channel: Mapped[str] = mapped_column(String(32), default="whatsapp")  # whatsapp | telegram | link_telegram
     sender_handle: Mapped[str] = mapped_column(String(120), index=True)
     code_hash: Mapped[str] = mapped_column(String(128))
     salt: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ChannelLink(Base):
+    """Explicit, revocable mapping between a WhatsApp/Telegram identity and a CareProfile."""
+
+    __tablename__ = "channel_links"
+    __table_args__ = (
+        UniqueConstraint("channel", "sender_handle", name="uq_channel_sender_handle"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    channel: Mapped[str] = mapped_column(String(32), index=True)  # telegram | whatsapp
+    sender_handle: Mapped[str] = mapped_column(String(120), index=True)
+    external_username: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    display_label: Mapped[str] = mapped_column(String(160), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
 

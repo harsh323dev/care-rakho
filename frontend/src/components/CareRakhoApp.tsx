@@ -1,8 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertOctagon, Bot, HeartPulse, LogIn, LogOut, Mic, Pill, PhoneCall, Users } from "lucide-react";
-import { AuthModal } from "@/components/AuthModal";
+import {
+  AlertOctagon,
+  Bot,
+  HeartPulse,
+  Link2,
+  LogIn,
+  LogOut,
+  Mic,
+  Pill,
+  PhoneCall,
+  ShieldCheck,
+  Unlink,
+  Users,
+} from "lucide-react";
+import { AuthModal, AuthPanel } from "@/components/AuthModal";
 import { ChannelsTab } from "@/components/ChannelsTab";
 import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
@@ -12,6 +25,7 @@ import type {
   AppLanguage,
   CaregiverGrant,
   ChannelEventItem,
+  ChannelLinkItem,
   FamilyOverviewResponse,
   PrescriptionItem,
   SystemStatus,
@@ -27,7 +41,7 @@ export function CareRakhoApp() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("voice");
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [familyOverview, setFamilyOverview] = useState<FamilyOverviewResponse | null>(null);
-  const [actorSlugOrId, setActorSlugOrId] = useState<string>("ramesh");
+  const [actorSlugOrId, setActorSlugOrId] = useState<string>("");
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
   const [todayData, setTodayData] = useState<TodayCareResponse | null>(null);
   const [prescriptions, setPrescriptions] = useState<PrescriptionItem[]>([]);
@@ -36,9 +50,12 @@ export function CareRakhoApp() {
   const [urgentModal, setUrgentModal] = useState<VoiceTurnResponse["urgent_guidance"]>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [channelEvents, setChannelEvents] = useState<ChannelEventItem[]>([]);
+  const [channelLinks, setChannelLinks] = useState<ChannelLinkItem[]>([]);
+  const [magicLinkBanner, setMagicLinkBanner] = useState<string | null>(null);
   const initialRoutedRef = useRef(false);
 
   const loadAll = useCallback(
@@ -52,37 +69,52 @@ export function CareRakhoApp() {
       const storedToken =
         typeof window !== "undefined" ? window.localStorage.getItem("carerakho_token") : null;
       const effectiveToken = tokenOverride !== undefined ? tokenOverride : storedToken;
-      if (effectiveToken) {
-        setAuthToken(effectiveToken);
-      }
-      const familyHeaders: HeadersInit = effectiveToken
-        ? { Authorization: `Bearer ${effectiveToken}` }
-        : {};
-      const [statusRes, familyRes] = await Promise.all([
-        fetch("/api/v1/system/status", { cache: "no-store" }),
-        fetch(`/api/v1/family/overview?actor_user_id=${encodeURIComponent(actorParam)}`, {
-          cache: "no-store",
-          headers: familyHeaders,
-        }),
-      ]);
 
+      const statusRes = await fetch("/api/v1/system/status", { cache: "no-store" });
       if (statusRes.ok) {
         setSystemStatus(await statusRes.json());
       }
-      if (!familyRes.ok) return;
+
+      if (!effectiveToken) {
+        setAuthToken(null);
+        setFamilyOverview(null);
+        setTodayData(null);
+        setPrescriptions([]);
+        setTimeline(null);
+        setChannelEvents([]);
+        setChannelLinks([]);
+        setAuthReady(true);
+        return;
+      }
+
+      setAuthToken(effectiveToken);
+      const familyRes = await fetch(
+        `/api/v1/family/overview?actor_user_id=${encodeURIComponent(actorParam)}`,
+        {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${effectiveToken}` },
+        }
+      );
+
+      if (!familyRes.ok) {
+        setAuthReady(true);
+        return;
+      }
 
       const family: FamilyOverviewResponse = await familyRes.json();
-      setFamilyOverview(family);
-
-      // If stored auth token expired or no longer matches an account, fall back cleanly to Demo Mode
-      if (effectiveToken && family.active_actor && ["ramesh", "sunita", "priya"].includes(family.active_actor.slug)) {
+      if (!family.active_actor) {
         if (typeof window !== "undefined") {
           window.localStorage.removeItem("carerakho_token");
         }
         setAuthToken(null);
+        setFamilyOverview(null);
+        setAuthReady(true);
+        return;
       }
 
-      const actorId = family.active_actor?.id || "";
+      setFamilyOverview(family);
+      const actorId = family.active_actor.id;
+      setActorSlugOrId(family.active_actor.slug);
       const ownProfile = family.members.find((m) => m.is_owner) ?? family.members[0];
       const targetProfileId =
         profileOverride && family.members.some((m) => m.care_profile_id === profileOverride)
@@ -90,9 +122,10 @@ export function CareRakhoApp() {
           : ownProfile?.care_profile_id || "";
 
       setSelectedProfileId(targetProfileId);
+      setAuthReady(true);
       if (!actorId || !targetProfileId) return;
 
-      const [todayRes, rxRes, tlRes, chRes] = await Promise.all([
+      const [todayRes, rxRes, tlRes, chRes, linksRes] = await Promise.all([
         fetch(
           `/api/v1/profiles/${targetProfileId}/today?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
@@ -107,6 +140,10 @@ export function CareRakhoApp() {
         ),
         fetch(
           `/api/v1/profiles/${targetProfileId}/channels?actor_user_id=${encodeURIComponent(actorId)}`,
+          { cache: "no-store" }
+        ),
+        fetch(
+          `/api/v1/channels/links?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
         ),
       ]);
@@ -133,8 +170,12 @@ export function CareRakhoApp() {
         const chPayload = await chRes.json();
         setChannelEvents(chPayload.events || []);
       }
+      if (linksRes.ok) {
+        const linksPayload = await linksRes.json();
+        setChannelLinks(linksPayload.links || []);
+      }
 
-      // First-time user (0 prescriptions) lands on Rx image upload; returning users land on Daily Log & Helpline
+      // First-time user (0 prescriptions) lands on Rx upload; returning users land on Daily Log & Helpline
       if (routeToDefaultTab || !initialRoutedRef.current) {
         initialRoutedRef.current = true;
         setActiveTab(rxList.length === 0 ? "meds" : "voice");
@@ -144,19 +185,45 @@ export function CareRakhoApp() {
   );
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    async function bootSession() {
+      if (typeof window !== "undefined") {
+        const params = new URLSearchParams(window.location.search);
+        const urlPin = params.get("pin");
+        const urlChannel = params.get("channel") || "telegram";
+        const urlHandle = params.get("handle") || "";
+
+        if (urlPin) {
+          window.history.replaceState({}, "", window.location.pathname);
+          const res = await fetch("/api/v1/auth/channel-pin/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              channel: urlChannel,
+              sender_handle: urlHandle,
+              pin: urlPin,
+            }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            window.localStorage.setItem("carerakho_token", data.token);
+            setMagicLinkBanner(`Signed in automatically via ${urlChannel}!`);
+            await loadAll(data.user.slug, data.care_profile_id || undefined, data.token, true);
+            return;
+          } else {
+            setMagicLinkBanner("That Telegram login link expired. Send 'LOGIN' in Telegram for a fresh link.");
+          }
+        }
+      }
+      await loadAll();
+    }
+    void bootSession();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const activeActorId = familyOverview?.active_actor?.id || "";
   const activeMember = familyOverview?.members.find(
     (m) => m.care_profile_id === selectedProfileId
   );
-
-  async function handleActorSwitch(newSlug: string) {
-    setActorSlugOrId(newSlug);
-    setLastVoiceReply(null);
-    await loadAll(newSlug, undefined);
-  }
 
   async function handleProfileSelect(profileId: string) {
     setSelectedProfileId(profileId);
@@ -225,16 +292,6 @@ export function CareRakhoApp() {
     const body = await res.json();
     await loadAll(actorSlugOrId, selectedProfileId);
     return body.notice || null;
-  }
-
-  async function handleLoadSample(scenario: "allergy_conflict" | "duplicate_paracetamol") {
-    if (!activeActorId || !selectedProfileId) return;
-    await fetch(`/api/v1/profiles/${selectedProfileId}/prescriptions/sample`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ actor_user_id: activeActorId, scenario }),
-    });
-    await loadAll(actorSlugOrId, selectedProfileId);
   }
 
   async function handleCreateManualRx(payload: {
@@ -323,7 +380,7 @@ export function CareRakhoApp() {
     message_type: "text" | "voice_note" | "rx_photo";
     text?: string;
     file?: File;
-  }): Promise<{ reply_hi?: string; reply_en?: string; error?: string }> {
+  }): Promise<{ reply_hi?: string; reply_en?: string; error?: string; generated_pin?: string }> {
     if (!activeActorId || !selectedProfileId) return { error: "No active profile." };
     const form = new FormData();
     form.set("care_profile_id", selectedProfileId);
@@ -335,9 +392,13 @@ export function CareRakhoApp() {
 
     const res = await fetch("/api/v1/channels/simulate", { method: "POST", body: form });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) return { error: data.detail || "Channel simulation failed." };
+    if (!res.ok) return { error: data.detail || "Channel request failed." };
     await loadAll(actorSlugOrId, selectedProfileId);
-    return { reply_hi: data.reply_hi, reply_en: data.reply_en };
+    return {
+      reply_hi: data.reply_hi,
+      reply_en: data.reply_en,
+      generated_pin: data.generated_pin,
+    };
   }
 
   async function handleDispatchChannelReminder(payload: {
@@ -365,6 +426,33 @@ export function CareRakhoApp() {
     };
   }
 
+  async function handleGenerateLinkCode(
+    careProfileId: string
+  ): Promise<{ link_code?: string; command?: string; error?: string }> {
+    if (!activeActorId) return { error: "Please sign in first." };
+    const res = await fetch("/api/v1/channels/links/code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor_user_id: activeActorId,
+        care_profile_id: careProfileId,
+        channel: "telegram",
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { error: data.detail || "Could not generate link code." };
+    return { link_code: data.link_code, command: data.command };
+  }
+
+  async function handleUnlinkChannel(linkId: string): Promise<void> {
+    if (!activeActorId) return;
+    await fetch(
+      `/api/v1/channels/links/${linkId}?actor_user_id=${encodeURIComponent(activeActorId)}`,
+      { method: "DELETE" }
+    );
+    await loadAll(actorSlugOrId, selectedProfileId);
+  }
+
   async function handleAuthenticated(
     token: string,
     user: { id: string; slug: string; display_name: string }
@@ -376,23 +464,26 @@ export function CareRakhoApp() {
     setActorSlugOrId(user.slug);
     setSelectedProfileId("");
     setLastVoiceReply(null);
+    setMagicLinkBanner(null);
     await loadAll(user.slug, undefined, token, true);
   }
 
-  async function handleSignOutToDemo() {
+  async function handleSignOut() {
     if (typeof window !== "undefined") {
       window.localStorage.removeItem("carerakho_token");
     }
     setProfileMenuOpen(false);
     setAuthToken(null);
+    setFamilyOverview(null);
     setSelectedProfileId("");
     setTodayData(null);
     setPrescriptions([]);
     setTimeline(null);
     setChannelEvents([]);
-    setActorSlugOrId("ramesh");
+    setChannelLinks([]);
+    setActorSlugOrId("");
     setLastVoiceReply(null);
-    await loadAll("ramesh", undefined, null, true);
+    initialRoutedRef.current = false;
   }
 
   async function handleVerifyPrescription(
@@ -459,6 +550,8 @@ export function CareRakhoApp() {
     await loadAll(actorSlugOrId, selectedProfileId);
   }
 
+  const isAuthenticated = Boolean(authToken && familyOverview?.active_actor);
+
   return (
     <div className="min-h-screen overflow-x-hidden bg-slate-50 pb-24 sm:pb-16">
       {/* Top Bar */}
@@ -474,7 +567,7 @@ export function CareRakhoApp() {
                   CareRakho
                 </h1>
                 <span className="rounded-full bg-teal-100/80 px-2 py-0.5 text-[11px] font-extrabold text-teal-800">
-                  Dual-Mode AI
+                  Telegram + Voice AI
                 </span>
               </div>
               <p className="truncate text-xs font-semibold text-teal-700">
@@ -500,44 +593,29 @@ export function CareRakhoApp() {
               ))}
             </div>
 
-            {/* Demo Persona Switcher or Auth Controls */}
-            {!authToken ? (
-              <div className="flex flex-1 items-center justify-end gap-2 sm:flex-initial">
-                <select
-                  aria-label="Active User Persona"
-                  value={actorSlugOrId}
-                  onChange={(e) => handleActorSwitch(e.target.value)}
-                  className="min-h-[40px] max-w-[165px] flex-1 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 shadow-2xs sm:max-w-none sm:px-3 sm:text-sm"
-                >
-                  {familyOverview?.users.map((u) => (
-                    <option key={u.id} value={u.slug}>
-                      Demo: {u.display_name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => setAuthModalOpen(true)}
-                  className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-teal-700 px-3 text-xs font-bold text-white shadow-xs transition hover:bg-teal-800 sm:px-3.5 sm:text-sm"
-                >
-                  <LogIn className="h-4 w-4" /> Sign In / Up
-                </button>
-              </div>
+            {!isAuthenticated ? (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-teal-700 px-4 text-xs font-bold text-white shadow-xs transition hover:bg-teal-800 sm:text-sm"
+              >
+                <LogIn className="h-4 w-4" /> Sign In / Sign Up
+              </button>
             ) : (
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setProfileMenuOpen(true)}
-                  className="inline-flex min-h-[40px] max-w-[160px] items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-bold text-teal-900 transition hover:bg-teal-100"
+                  className="inline-flex min-h-[40px] max-w-[180px] items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-bold text-teal-900 transition hover:bg-teal-100"
                 >
                   <Users className="h-4 w-4 shrink-0" />
                   <span className="truncate">
-                    {familyOverview?.active_actor?.display_name || actorSlugOrId}
+                    {familyOverview?.active_actor?.display_name || "Profile"}
                   </span>
                 </button>
                 <button
                   type="button"
-                  onClick={handleSignOutToDemo}
+                  onClick={handleSignOut}
                   className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-rose-600 px-3 text-xs font-bold text-white shadow-sm transition hover:bg-rose-700"
                 >
                   <LogOut className="h-4 w-4" /> Log Out
@@ -547,247 +625,312 @@ export function CareRakhoApp() {
           </div>
         </div>
 
-        {/* Desktop / Tablet Navigation Tabs */}
-        <nav className="mx-auto hidden max-w-5xl gap-2 px-4 pb-3 sm:flex">
-          <button
-            type="button"
-            onClick={() => setActiveTab("voice")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
-              activeTab === "voice"
-                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
-                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-            }`}
-          >
-            <Mic className="h-4 w-4" /> Daily Log & Helpline
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("meds")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
-              activeTab === "meds"
-                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
-                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-            }`}
-          >
-            <Pill className="h-4 w-4" /> Rx Upload & Safety
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("channels")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
-              activeTab === "channels"
-                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
-                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-            }`}
-          >
-            <Bot className="h-4 w-4" /> WhatsApp, Telegram & Calls
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("family")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
-              activeTab === "family"
-                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
-                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-            }`}
-          >
-            <Users className="h-4 w-4" /> CareCircle
-          </button>
-        </nav>
+        {/* Desktop / Tablet Navigation Tabs (shown when signed in) */}
+        {isAuthenticated && (
+          <nav className="mx-auto hidden max-w-5xl gap-2 px-4 pb-3 sm:flex">
+            <button
+              type="button"
+              onClick={() => setActiveTab("voice")}
+              className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
+                activeTab === "voice"
+                  ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <Mic className="h-4 w-4" /> Daily Log &amp; Helpline
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("meds")}
+              className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
+                activeTab === "meds"
+                  ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <Pill className="h-4 w-4" /> Rx Upload &amp; Safety
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("channels")}
+              className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
+                activeTab === "channels"
+                  ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <Bot className="h-4 w-4" /> Telegram, Bot &amp; Calls
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("family")}
+              className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
+                activeTab === "family"
+                  ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <Users className="h-4 w-4" /> CareCircle
+            </button>
+          </nav>
+        )}
       </header>
 
       {/* Main Content */}
       <main className="mx-auto max-w-5xl px-3 pt-4 sm:px-4 sm:pt-6">
-        {/* Hero Vitality & Patient Adherence Banner */}
-        <section className="mb-5 overflow-hidden rounded-[32px] border border-teal-200/80 bg-gradient-to-br from-teal-800 via-teal-700 to-emerald-800 p-5 text-white shadow-xl shadow-teal-900/10">
-          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-white/15 text-2xl font-black text-white backdrop-blur-md ring-2 ring-white/30">
-                {activeMember?.display_name ? activeMember.display_name.charAt(0).toUpperCase() : "P"}
+        {magicLinkBanner && (
+          <div className="mb-4 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm font-semibold text-sky-900">
+            {magicLinkBanner}
+          </div>
+        )}
+
+        {!authReady ? (
+          <div className="rounded-3xl border border-slate-200 bg-white p-10 text-center text-sm font-semibold text-slate-600 shadow-xs">
+            Loading CareRakho...
+          </div>
+        ) : !isAuthenticated ? (
+          /* Real User Onboarding & Sign-In Landing Experience (Zero Demo Profiles) */
+          <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
+            <section className="space-y-4 rounded-[32px] border border-teal-200/80 bg-gradient-to-br from-teal-800 via-teal-700 to-emerald-800 p-6 text-white shadow-xl lg:col-span-6">
+              <div className="inline-flex items-center gap-2 rounded-full bg-white/15 px-3 py-1 text-xs font-bold text-teal-50">
+                <ShieldCheck className="h-4 w-4 text-emerald-300" /> Elderly-First Healthcare Companion
               </div>
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-xl font-extrabold tracking-tight text-white sm:text-2xl">
-                    {activeMember?.display_name || "Patient"}
-                  </h2>
-                  <span className="rounded-full bg-emerald-400/25 px-2.5 py-0.5 text-xs font-bold text-emerald-100 backdrop-blur-xs ring-1 ring-emerald-300/40">
-                    {activeMember?.relationship_label || "Self"} • Age {activeMember?.age || 65}
-                  </span>
+              <h2 className="text-2xl font-black tracking-tight sm:text-3xl">
+                Care for parents via Telegram, Voice &amp; Live Caretaker Logs
+              </h2>
+              <p className="text-sm leading-relaxed text-teal-100">
+                Elders never need to learn complex apps. They snap a prescription photo or ask in Hindi,
+                Hinglish, or English on Telegram—while caregivers review every logged dose and alert here.
+              </p>
+
+              <div className="space-y-3 pt-2">
+                <div className="rounded-2xl bg-white/10 p-3.5 backdrop-blur-xs">
+                  <p className="text-sm font-bold text-white">1. Message our Telegram Bot</p>
+                  <p className="mt-0.5 text-xs text-teal-100">
+                    Send <code className="rounded bg-black/25 px-1.5 font-mono">/start</code>, upload a prescription photo, or send <code className="rounded bg-black/25 px-1.5 font-mono">LOGIN</code> for an instant 1-tap web PIN.
+                  </p>
                 </div>
-                <p className="mt-1 text-xs text-teal-100 sm:text-sm">
-                  {todayData?.doses.filter((d) => d.status === "confirmed_intake").length ?? 0} of{" "}
-                  {todayData?.doses.length ?? 0} doses confirmed today • CareSafe Protected
-                </p>
+                <div className="rounded-2xl bg-white/10 p-3.5 backdrop-blur-xs">
+                  <p className="text-sm font-bold text-white">2. Deterministic CareSafe Guardrails</p>
+                  <p className="mt-0.5 text-xs text-teal-100">
+                    Flags allergy conflicts and duplicate Paracetamol/NSAID salts before any medicine schedule is activated.
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/10 p-3.5 backdrop-blur-xs">
+                  <p className="text-sm font-bold text-white">3. Link or Unlink Any Profile</p>
+                  <p className="mt-0.5 text-xs text-teal-100">
+                    Connect your registered email profile to your Telegram with <code className="rounded bg-black/25 px-1.5 font-mono">/link &lt;code&gt;</code> or unlink anytime with <code className="rounded bg-black/25 px-1.5 font-mono">/unlink</code>.
+                  </p>
+                </div>
               </div>
-            </div>
+            </section>
 
-            {/* Quick Channel & Emergency Shortcut */}
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveTab("channels")}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white/20 px-3.5 text-xs font-bold text-white backdrop-blur-md transition hover:bg-white/30"
-              >
-                <Bot className="h-4 w-4" /> Open WhatsApp Bot
-              </button>
-              <a
-                href="tel:112"
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-rose-500 px-3.5 text-xs font-bold text-white transition hover:bg-rose-600 shadow-xs"
-              >
-                <PhoneCall className="h-4 w-4" /> 112 SOS
-              </a>
-            </div>
+            <section className="rounded-[32px] border border-slate-200 bg-white p-5 shadow-md sm:p-6 lg:col-span-6">
+              <AuthPanel
+                defaultLanguage={language}
+                onAuthenticated={handleAuthenticated}
+              />
+            </section>
           </div>
+        ) : (
+          <>
+            {/* Hero Vitality & Patient Adherence Banner */}
+            <section className="mb-5 overflow-hidden rounded-[32px] border border-teal-200/80 bg-gradient-to-br from-teal-800 via-teal-700 to-emerald-800 p-5 text-white shadow-xl shadow-teal-900/10">
+              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                <div className="flex items-center gap-3.5">
+                  <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-white/15 text-2xl font-black text-white backdrop-blur-md ring-2 ring-white/30">
+                    {activeMember?.display_name ? activeMember.display_name.charAt(0).toUpperCase() : "P"}
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-xl font-extrabold tracking-tight text-white sm:text-2xl">
+                        {activeMember?.display_name || "Patient"}
+                      </h2>
+                      <span className="rounded-full bg-emerald-400/25 px-2.5 py-0.5 text-xs font-bold text-emerald-100 backdrop-blur-xs ring-1 ring-emerald-300/40">
+                        {activeMember?.relationship_label || "Self"} • Age {activeMember?.age || 35}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-teal-100 sm:text-sm">
+                      {todayData?.doses.filter((d) => d.status === "confirmed_intake").length ?? 0} of{" "}
+                      {todayData?.doses.length ?? 0} doses confirmed today • CareSafe Protected
+                    </p>
+                  </div>
+                </div>
 
-          {/* 4-Card Vitality Metric Strip */}
-          <div className="mt-4 grid grid-cols-2 gap-2.5 pt-3 border-t border-white/15 sm:grid-cols-4">
-            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Adherence Streak</span>
-              <p className="text-sm font-extrabold text-white flex items-center gap-1">
-                🔥 5 Days On Track
-              </p>
-            </div>
-            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Today&apos;s Doses</span>
-              <p className="text-sm font-extrabold text-white">
-                {todayData?.doses.length ?? 0} Scheduled
-              </p>
-            </div>
-            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">CareSafe Shield</span>
-              <p className="text-sm font-extrabold text-emerald-200 flex items-center gap-1">
-                🛡️ 100% Active
-              </p>
-            </div>
-            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Chat Channels</span>
-              <p className="text-sm font-extrabold text-sky-200 flex items-center gap-1">
-                💬 WA &amp; TG Armed
-              </p>
-            </div>
-          </div>
-        </section>
+                {/* Quick Channel & Emergency Shortcut */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("channels")}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white/20 px-3.5 text-xs font-bold text-white backdrop-blur-md transition hover:bg-white/30"
+                  >
+                    <Bot className="h-4 w-4" /> Telegram &amp; Links ({channelLinks.length})
+                  </button>
+                  <a
+                    href="tel:112"
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-rose-500 px-3.5 text-xs font-bold text-white transition hover:bg-rose-600 shadow-xs"
+                  >
+                    <PhoneCall className="h-4 w-4" /> 112 SOS
+                  </a>
+                </div>
+              </div>
 
-        {/* Active Safety Disclaimer */}
-        <p className="mb-4 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600 shadow-2xs">
-          <strong>Safety Note:</strong> CareRakho organizes verified prescriptions and flags safety
-          risks using synthetic demo data. It never diagnoses or changes treatment—always confirm
-          medical decisions with your doctor or pharmacist.
-        </p>
+              {/* 4-Card Vitality Metric Strip */}
+              <div className="mt-4 grid grid-cols-2 gap-2.5 pt-3 border-t border-white/15 sm:grid-cols-4">
+                <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Active Meds</span>
+                  <p className="text-sm font-extrabold text-white">
+                    {todayData?.active_regimens.length ?? 0} Verified
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Today&apos;s Doses</span>
+                  <p className="text-sm font-extrabold text-white">
+                    {todayData?.doses.length ?? 0} Scheduled
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">CareSafe Shield</span>
+                  <p className="text-sm font-extrabold text-emerald-200 flex items-center gap-1">
+                    🛡️ 100% Active
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Linked Channels</span>
+                  <p className="text-sm font-extrabold text-sky-200 flex items-center gap-1">
+                    💬 {channelLinks.length} Connected
+                  </p>
+                </div>
+              </div>
+            </section>
 
-        {accessError && (
-          <div className="mb-4 rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm font-semibold text-rose-900 shadow-xs">
-            {accessError}
-          </div>
-        )}
+            {/* Active Safety Disclaimer */}
+            <p className="mb-4 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600 shadow-2xs">
+              <strong>Safety Note:</strong> CareRakho organizes your verified prescriptions and flags
+              CareSafe safety risks. It never diagnoses or changes treatment—always confirm medical
+              decisions with your doctor or pharmacist.
+            </p>
 
-        {activeTab === "voice" && (
-          <VoiceTab
-            language={language}
-            todayData={todayData}
-            groqEnabled={Boolean(systemStatus?.ai.groq_stt_enabled)}
-            onVoiceText={handleVoiceText}
-            onVoiceAudio={handleVoiceAudio}
-            onDoseAction={handleDoseAction}
-            lastVoiceReply={lastVoiceReply}
-          />
-        )}
+            {accessError && (
+              <div className="mb-4 rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm font-semibold text-rose-900 shadow-xs">
+                {accessError}
+              </div>
+            )}
 
-        {activeTab === "meds" && (
-          <MedsTab
-            language={language}
-            prescriptions={prescriptions}
-            canVerifyRx={Boolean(activeMember?.permissions.can_verify_rx)}
-            isFirstRun={prescriptions.length === 0}
-            onUploadFile={handleUploadFile}
-            onLoadSample={handleLoadSample}
-            onCreateManualRx={handleCreateManualRx}
-            onVerifyPrescription={handleVerifyPrescription}
-          />
-        )}
+            {activeTab === "voice" && (
+              <VoiceTab
+                language={language}
+                todayData={todayData}
+                groqEnabled={Boolean(systemStatus?.ai.groq_stt_enabled)}
+                onVoiceText={handleVoiceText}
+                onVoiceAudio={handleVoiceAudio}
+                onDoseAction={handleDoseAction}
+                lastVoiceReply={lastVoiceReply}
+              />
+            )}
 
-        {activeTab === "channels" && (
-          <ChannelsTab
-            language={language}
-            patientName={activeMember?.display_name || familyOverview?.active_actor?.display_name || "Patient"}
-            channelEvents={channelEvents}
-            systemStatus={systemStatus}
-            onSimulateMessage={handleSimulateChannelMessage}
-            onDispatchReminder={handleDispatchChannelReminder}
-            onOpenAuthModal={() => setAuthModalOpen(true)}
-          />
-        )}
+            {activeTab === "meds" && (
+              <MedsTab
+                language={language}
+                prescriptions={prescriptions}
+                canVerifyRx={Boolean(activeMember?.permissions.can_verify_rx)}
+                isFirstRun={prescriptions.length === 0}
+                onUploadFile={handleUploadFile}
+                onCreateManualRx={handleCreateManualRx}
+                onVerifyPrescription={handleVerifyPrescription}
+              />
+            )}
 
-        {activeTab === "family" && (
-          <FamilyTab
-            language={language}
-            members={familyOverview?.members || []}
-            selectedProfileId={selectedProfileId}
-            timeline={timeline}
-            onSelectProfile={handleProfileSelect}
-            onAcknowledgeAlert={handleAcknowledgeAlert}
-            onAddMember={handleAddMember}
-            onAddAllergy={handleAddAllergy}
-            onInviteCaregiver={handleInviteCaregiver}
-            onUpdateConsent={handleUpdateConsent}
-          />
+            {activeTab === "channels" && (
+              <ChannelsTab
+                language={language}
+                patientName={activeMember?.display_name || familyOverview?.active_actor?.display_name || "Patient"}
+                selectedProfileId={selectedProfileId}
+                channelEvents={channelEvents}
+                channelLinks={channelLinks}
+                systemStatus={systemStatus}
+                onSimulateMessage={handleSimulateChannelMessage}
+                onDispatchReminder={handleDispatchChannelReminder}
+                onGenerateLinkCode={handleGenerateLinkCode}
+                onUnlinkChannel={handleUnlinkChannel}
+                onOpenAuthModal={() => setAuthModalOpen(true)}
+              />
+            )}
+
+            {activeTab === "family" && (
+              <FamilyTab
+                language={language}
+                members={familyOverview?.members || []}
+                selectedProfileId={selectedProfileId}
+                timeline={timeline}
+                onSelectProfile={handleProfileSelect}
+                onAcknowledgeAlert={handleAcknowledgeAlert}
+                onAddMember={handleAddMember}
+                onAddAllergy={handleAddAllergy}
+                onInviteCaregiver={handleInviteCaregiver}
+                onUpdateConsent={handleUpdateConsent}
+              />
+            )}
+          </>
         )}
       </main>
 
-      {/* Mobile-First Floating Glass Navigation */}
-      <nav
-        aria-label="Mobile navigation"
-        className="glass-panel fixed bottom-3 inset-x-3 z-40 mx-auto grid max-w-md grid-cols-4 rounded-3xl p-1.5 shadow-2xl backdrop-blur-xl sm:hidden"
-      >
-        <button
-          type="button"
-          onClick={() => setActiveTab("voice")}
-          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
-            activeTab === "voice"
-              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
-              : "text-slate-600 hover:text-slate-900"
-          }`}
+      {/* Mobile-First Floating Glass Navigation (shown when signed in) */}
+      {isAuthenticated && (
+        <nav
+          aria-label="Mobile navigation"
+          className="glass-panel fixed bottom-3 inset-x-3 z-40 mx-auto grid max-w-md grid-cols-4 rounded-3xl p-1.5 shadow-2xl backdrop-blur-xl sm:hidden"
         >
-          <Mic className="h-4.5 w-4.5" />
-          <span>Daily</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab("meds")}
-          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
-            activeTab === "meds"
-              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
-              : "text-slate-600 hover:text-slate-900"
-          }`}
-        >
-          <Pill className="h-4.5 w-4.5" />
-          <span>Rx Upload</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab("channels")}
-          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
-            activeTab === "channels"
-              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
-              : "text-slate-600 hover:text-slate-900"
-          }`}
-        >
-          <Bot className="h-4.5 w-4.5" />
-          <span>Bot & Call</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab("family")}
-          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
-            activeTab === "family"
-              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
-              : "text-slate-600 hover:text-slate-900"
-          }`}
-        >
-          <Users className="h-4.5 w-4.5" />
-          <span>CareCircle</span>
-        </button>
-      </nav>
+          <button
+            type="button"
+            onClick={() => setActiveTab("voice")}
+            className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+              activeTab === "voice"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Mic className="h-4.5 w-4.5" />
+            <span>Daily</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("meds")}
+            className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+              activeTab === "meds"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Pill className="h-4.5 w-4.5" />
+            <span>Rx Upload</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("channels")}
+            className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+              activeTab === "channels"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Bot className="h-4.5 w-4.5" />
+            <span>Bot &amp; Link</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("family")}
+            className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+              activeTab === "family"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Users className="h-4.5 w-4.5" />
+            <span>CareCircle</span>
+          </button>
+        </nav>
+      )}
 
       {/* Account Profile Menu Dialog */}
       <Modal open={profileMenuOpen} onClose={() => setProfileMenuOpen(false)}>
@@ -799,6 +942,39 @@ export function CareRakhoApp() {
             Handle: @{familyOverview?.active_actor?.slug || actorSlugOrId} • Signed-in Account
           </p>
         </div>
+
+        {/* Linked Handles inside Profile Modal for instant unlink */}
+        <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+            <Link2 className="h-3.5 w-3.5 text-sky-700" /> Linked Messaging Handles
+          </div>
+          {channelLinks.length === 0 ? (
+            <p className="mt-1.5 text-xs text-slate-500">
+              No Telegram or WhatsApp handles linked yet.
+            </p>
+          ) : (
+            <div className="mt-2 space-y-1.5">
+              {channelLinks.map((lk) => (
+                <div
+                  key={lk.id}
+                  className="flex items-center justify-between gap-2 rounded-xl bg-white px-2.5 py-2 text-xs ring-1 ring-slate-200"
+                >
+                  <span className="truncate font-semibold text-slate-800">
+                    {lk.channel.toUpperCase()}: {lk.display_label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleUnlinkChannel(lk.id)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-50 px-2 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100"
+                  >
+                    <Unlink className="h-3 w-3" /> Unlink
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
         <div className="mt-4 space-y-2">
           <button
             type="button"
@@ -808,7 +984,7 @@ export function CareRakhoApp() {
               setActiveTab("family");
             }}
           >
-            <Users className="h-4 w-4" /> Manage Family Members & Allergies
+            <Users className="h-4 w-4" /> Manage Family Members &amp; Allergies
           </button>
           <button
             type="button"
@@ -818,14 +994,14 @@ export function CareRakhoApp() {
               setActiveTab("channels");
             }}
           >
-            <Bot className="h-4 w-4" /> Open WhatsApp / Telegram & Call Hub
+            <Bot className="h-4 w-4" /> Open Telegram, Bot &amp; Unlink Hub
           </button>
           <button
             type="button"
             className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl bg-rose-600 px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:bg-rose-700"
-            onClick={handleSignOutToDemo}
+            onClick={handleSignOut}
           >
-            <LogOut className="h-4 w-4" /> Log Out to Demo Mode
+            <LogOut className="h-4 w-4" /> Log Out
           </button>
         </div>
       </Modal>

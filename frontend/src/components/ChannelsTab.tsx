@@ -3,8 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Bot,
+  Check,
   CheckCheck,
+  Copy,
   FileUp,
+  Link2,
   Mic,
   PhoneCall,
   PhoneForwarded,
@@ -13,15 +16,22 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
-  Volume2,
+  Unlink,
   Wifi,
 } from "lucide-react";
-import type { AppLanguage, ChannelEventItem, SystemStatus } from "@/lib/types";
+import type {
+  AppLanguage,
+  ChannelEventItem,
+  ChannelLinkItem,
+  SystemStatus,
+} from "@/lib/types";
 
 interface ChannelsTabProps {
   language: AppLanguage;
   patientName: string;
+  selectedProfileId: string;
   channelEvents: ChannelEventItem[];
+  channelLinks: ChannelLinkItem[];
   systemStatus: SystemStatus | null;
   onSimulateMessage: (payload: {
     channel: "whatsapp" | "telegram";
@@ -33,6 +43,10 @@ interface ChannelsTabProps {
     channel: "whatsapp" | "telegram";
     simulate_unanswered: boolean;
   }) => Promise<{ status?: string; reminder_text?: string; call_script?: string; error?: string }>;
+  onGenerateLinkCode?: (
+    careProfileId: string
+  ) => Promise<{ link_code?: string; command?: string; error?: string }>;
+  onUnlinkChannel?: (linkId: string) => Promise<void>;
   onOpenAuthModal?: () => void;
 }
 
@@ -48,16 +62,22 @@ interface SimulatedChatMessage {
 export function ChannelsTab({
   language,
   patientName,
+  selectedProfileId,
   channelEvents,
+  channelLinks,
   systemStatus,
   onSimulateMessage,
   onDispatchReminder,
+  onGenerateLinkCode,
+  onUnlinkChannel,
   onOpenAuthModal,
 }: ChannelsTabProps) {
-  const [channel, setChannel] = useState<"whatsapp" | "telegram">("whatsapp");
+  const [channel, setChannel] = useState<"whatsapp" | "telegram">("telegram");
   const [messageText, setMessageText] = useState("");
-  const [senderHandle, setSenderHandle] = useState("+91-9876543210");
   const [busy, setBusy] = useState(false);
+  const [linkCommand, setLinkCommand] = useState<string | null>(null);
+  const [linkCopied, setLinkCopied] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
 
   // In-phone simulated chat messages
   const [chatMessages, setChatMessages] = useState<SimulatedChatMessage[]>([
@@ -356,7 +376,7 @@ export function ChannelsTab({
                       <span className="text-emerald-300">✓</span>
                     </h3>
                     <p className="text-[11px] text-teal-100/90">
-                      online • {senderHandle || patientName}
+                      online • {patientName}
                     </p>
                   </div>
                 </div>
@@ -562,8 +582,123 @@ export function ChannelsTab({
           </div>
         </div>
 
-        {/* Right Column: Omnichannel Controls & Escalation Triggers (5 cols) */}
+        {/* Right Column: Linked Handles, Bot Commands & Escalation Triggers (5 cols) */}
         <div className="space-y-4 lg:col-span-5">
+          {/* 0. Link / Unlink Real Telegram & WhatsApp Numbers */}
+          <section className="rounded-3xl border border-sky-200/80 bg-gradient-to-br from-sky-50/70 to-white p-4 shadow-sm">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sky-950">
+                <Link2 className="h-4 w-4 text-sky-700" />
+                <h3 className="text-sm font-bold">Linked Telegram &amp; WhatsApp</h3>
+              </div>
+              {onGenerateLinkCode && selectedProfileId && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setLinkError(null);
+                    setBusy(true);
+                    try {
+                      const res = await onGenerateLinkCode(selectedProfileId);
+                      if (res.error) setLinkError(res.error);
+                      else if (res.command) setLinkCommand(res.command);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-xl bg-sky-700 px-3 text-xs font-bold text-white shadow-xs hover:bg-sky-800 disabled:opacity-50"
+                >
+                  <Link2 className="h-3.5 w-3.5" /> Link Telegram
+                </button>
+              )}
+            </div>
+
+            <p className="mt-1 text-xs text-slate-600">
+              Bind your personal Telegram chat to <strong>{patientName}</strong>, or unlink a number from old profiles anytime.
+            </p>
+
+            {linkCommand && (
+              <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50 px-3 py-2 text-xs text-sky-950">
+                <div>
+                  <span className="font-semibold">Send in Telegram Bot:</span>{" "}
+                  <code className="rounded bg-white px-1.5 py-0.5 font-mono font-bold text-sky-900">
+                    {linkCommand}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard?.writeText(linkCommand);
+                    setLinkCopied(true);
+                    setTimeout(() => setLinkCopied(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-2 py-1 text-[11px] font-bold text-white"
+                >
+                  {linkCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {linkCopied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            )}
+
+            {linkError && (
+              <p className="mt-2 text-xs font-semibold text-rose-700">{linkError}</p>
+            )}
+
+            <div className="mt-3 space-y-2">
+              {channelLinks.map((lk) => (
+                <div
+                  key={lk.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                          lk.channel === "telegram"
+                            ? "bg-sky-100 text-sky-800"
+                            : "bg-emerald-100 text-emerald-800"
+                        }`}
+                      >
+                        {lk.channel}
+                      </span>
+                      <span className="truncate font-bold text-slate-900">
+                        {lk.display_label}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                      Profile: {lk.care_profile_name}
+                    </p>
+                  </div>
+                  {onUnlinkChannel && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await onUnlinkChannel(lk.id);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-800 hover:bg-rose-100"
+                    >
+                      <Unlink className="h-3 w-3" /> Unlink
+                    </button>
+                  )}
+                </div>
+              ))}
+              {channelLinks.length === 0 && (
+                <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2.5 text-center text-[11px] text-slate-500">
+                  No Telegram or WhatsApp handle linked yet. Click &ldquo;Link Telegram&rdquo; above or send <code className="font-bold">/start</code> to the bot.
+                </p>
+              )}
+            </div>
+            <p className="mt-2 text-[11px] text-slate-500">
+              Tip: You can also type <code className="font-bold">/unlink</code> directly inside your Telegram chat to detach anytime.
+            </p>
+          </section>
+
           {/* 1. Fast Chat-First Onboarding & PIN Testing */}
           <section className="rounded-3xl border border-teal-200/80 bg-white p-4 shadow-sm">
             <div className="flex items-center justify-between">

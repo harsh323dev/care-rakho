@@ -15,8 +15,18 @@ class Settings(BaseSettings):
     environment: str = "development"
     database_url: str = "sqlite+aiosqlite:///./carerakho_dev.db"
     upload_dir: str = "./data/uploads"
-    demo_auto_seed: bool = True
+    demo_auto_seed: bool = False
     app_secret_key: str = "carerakho-open-source-local-dev-signing-key"
+    frontend_public_url: str = "https://care-rakho.vercel.app"
+
+    # Email delivery (Resend HTTPS API or standard SMTP for password reset codes)
+    resend_api_key: str = ""
+    mail_from: str = "CareRakho <onboarding@resend.dev>"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
 
     # Optional AI provider keys (never required for boot or core safety features)
     groq_api_key: str = ""
@@ -39,11 +49,20 @@ class Settings(BaseSettings):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def email_provider_name(self) -> str:
+        """Return active configured email delivery method without exposing secrets."""
+        if self.resend_api_key.strip():
+            return "resend"
+        if self.smtp_host.strip() and self.smtp_user.strip() and self.smtp_password.strip():
+            return "smtp"
+        return "not_configured"
+
     def ai_capabilities(self) -> dict[str, object]:
         """Describe active Dual-Mode AI capabilities without exposing secret values."""
         groq_ready = bool(self.groq_api_key.strip())
         gemini_ready = bool(self.gemini_api_key.strip())
         ollama_ready = bool(self.ollama_base_url.strip())
+        email_provider = self.email_provider_name()
 
         if groq_ready or gemini_ready:
             mode = "cloud_enhanced"
@@ -86,6 +105,8 @@ class Settings(BaseSettings):
                     and self.twilio_auth_token.strip()
                     and self.twilio_from_number.strip()
                 ),
+                "email_live": email_provider != "not_configured",
+                "email_provider": email_provider,
                 "mcp_enabled": True,
             },
         }

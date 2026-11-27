@@ -18,9 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.mailer import send_password_reset_email
+from app.core.telegram_client import (
+    normalize_channel_handle_variants,
+    send_telegram_message,
+)
 from app.db.models import (
     CareCircle,
     CareProfile,
+    ChannelLink,
     ChannelLoginCode,
     PasswordResetToken,
     PatientAllergy,
@@ -78,7 +84,7 @@ class ChannelPinLoginRequest(BaseModel):
     """Verify 6-digit PIN requested over WhatsApp or Telegram and return signed session token."""
 
     channel: str = "whatsapp"
-    sender_handle: str
+    sender_handle: str = ""
     pin: str
 
 
@@ -250,13 +256,15 @@ async def request_password_reset(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Generate a 15-minute salted, hashed password reset code without exposing account existence."""
+    """Generate a 15-minute salted reset code and deliver it via Resend/SMTP (or Telegram fallback)."""
     clean_email = payload.email.strip().lower()
     cred = await db.scalar(select(UserCredential).where(UserCredential.email == clean_email))
     if cred is None:
         return {
             "status": "ok",
-            "message": "If an account exists for that email, a reset code has been generated.",
+            "email_sent": False,
+            "delivery_method": "none",
+            "message": "If an account exists for that email, a reset code has been sent.",
             "prototype_reset_code": None,
         }
 
@@ -271,11 +279,69 @@ async def request_password_reset(
     db.add(reset_entry)
     await db.commit()
 
-    return {
-        "status": "ok",
-        "message": "6-digit reset code generated (valid for 15 minutes). Connect SMTP later to email this automatically.",
-        "prototype_reset_code": raw_code if settings.environment != "production" else None,
-    }
+    # 1. Try real email delivery via Resend API or SMTP
+    mail_res = await send_password_reset_email(clean_email, raw_code, settings)
+    if mail_res.sent:
+        return {
+            "status": "ok",
+            "email_sent": True,
+            "delivery_method": mail_res.provider,
+            "message": f"6-digit reset code sent to {clean_email} via {mail_res.provider.upper()} (valid 15 mins). Check inbox or spam.",
+            "prototype_reset_code": None,
+        }
+
+    # 2. If user has a linked Telegram account and a bot token is available, send securely via Telegram
+    tg_link = await db.scalar(
+        select(ChannelLink).where(
+            ChannelLink.user_id == cred.user_id,
+            ChannelLink.channel == "telegram",
+        )
+    )
+    if tg_link is not None:
+        tg_chat = tg_link.sender_handle.replace("tg:", "").strip()
+        if tg_chat.isdigit():
+            tg_sent = await send_telegram_message(
+                tg_chat,
+                (
+                    f"🔑 CareRakho Password Reset Code for {clean_email}: {raw_code}\n\n"
+                    "This code is valid for 15 minutes. Enter it on the Reset Password screen."
+                ),
+                settings,
+            )
+            if tg_sent:
+                return {
+                    "status": "ok",
+                    "email_sent": False,
+                    "delivery_method": "telegram",
+                    "message": "Email server is not configured yet, so we sent your 6-digit reset code to your linked Telegram bot!",
+                    "prototype_reset_code": None,
+                }
+
+    # 3. Local dev/test environment helper
+    if settings.environment in {"development", "test"} and mail_res.provider == "not_configured":
+        return {
+            "status": "ok",
+            "email_sent": False,
+            "delivery_method": "dev_preview",
+            "message": "Dev mode: 6-digit reset code generated (configure RESEND_API_KEY or SMTP_* for real emails).",
+            "prototype_reset_code": raw_code,
+        }
+
+    # 4. Honest failure instead of silently pretending an email went out
+    if mail_res.provider == "error":
+        raise HTTPException(
+            status_code=502,
+            detail=f"Email delivery failed ({mail_res.detail}). Please check your Resend/SMTP settings.",
+        )
+
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "Email service is not configured on the backend server yet. "
+            "Set RESEND_API_KEY or SMTP_HOST/SMTP_USER/SMTP_PASSWORD in Render Environment Variables "
+            "(or link your Telegram account to receive codes there)."
+        ),
+    )
 
 
 @router.post("/reset-password")
@@ -358,26 +424,53 @@ async def request_channel_pin(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Generate a 6-digit portal login PIN for a WhatsApp phone or Telegram handle, auto-onboarding if new."""
-    clean_handle = payload.sender_handle.strip()
+    raw_handle = payload.sender_handle.strip()
     clean_channel = (
         payload.channel.strip().lower() if payload.channel in {"whatsapp", "telegram"} else "whatsapp"
     )
-    if not clean_handle:
+    if not raw_handle:
         raise HTTPException(
-            status_code=400, detail="Sender handle (phone number or chat ID) is required."
+            status_code=400, detail="Sender handle (phone number or Telegram ID) is required."
         )
 
-    clean_slug_suffix = re.sub(r"[^a-z0-9]", "", clean_handle.lower())[:24]
-    user = await db.scalar(
-        select(User).where(
-            (User.phone_masked == clean_handle)
-            | (User.slug == f"{clean_channel}-{clean_slug_suffix}")
+    variants = normalize_channel_handle_variants(clean_channel, raw_handle)
+    clean_handle = (
+        f"tg:{raw_handle.lstrip('@')}"
+        if clean_channel == "telegram" and raw_handle.lstrip("@").isdigit()
+        else raw_handle
+    )
+
+    # Check ChannelLink first (by handle variants or username)
+    link = await db.scalar(
+        select(ChannelLink).where(
+            ChannelLink.channel == clean_channel,
+            (
+                ChannelLink.sender_handle.in_(variants)
+                | ChannelLink.external_username.in_([v.lstrip("@").lower() for v in variants])
+            ),
         )
     )
+
+    user: User | None = None
+    profile: CareProfile | None = None
+    if link is not None:
+        clean_handle = link.sender_handle
+        user = await db.get(User, link.user_id)
+        profile = await db.get(CareProfile, link.care_profile_id)
+
+    clean_slug_suffix = re.sub(r"[^a-z0-9]", "", clean_handle.lower())[:24]
+    if user is None:
+        user = await db.scalar(
+            select(User).where(
+                User.phone_masked.in_(variants)
+                | (User.slug == f"{clean_channel}-{clean_slug_suffix}")
+            )
+        )
+
     is_new = False
     if user is None:
         is_new = True
-        slug = f"{clean_channel}-{clean_slug_suffix}"
+        slug = f"{clean_channel}-{clean_slug_suffix or secrets.token_hex(4)}"
         user = User(
             slug=slug,
             display_name=f"Patient ({clean_handle})",
@@ -402,6 +495,31 @@ async def request_channel_pin(
         )
         db.add(profile)
         await db.flush()
+    elif profile is None:
+        profile = await db.scalar(
+            select(CareProfile)
+            .where(CareProfile.owner_user_id == user.id)
+            .order_by(CareProfile.created_at)
+        )
+
+    if profile is not None and link is None:
+        existing_link = await db.scalar(
+            select(ChannelLink).where(
+                ChannelLink.channel == clean_channel,
+                ChannelLink.sender_handle == clean_handle,
+            )
+        )
+        if existing_link is None:
+            db.add(
+                ChannelLink(
+                    user_id=user.id,
+                    care_profile_id=profile.id,
+                    channel=clean_channel,
+                    sender_handle=clean_handle,
+                    display_label=clean_handle,
+                )
+            )
+            await db.flush()
 
     raw_pin = f"{secrets.randbelow(900000) + 100000}"
     salt = secrets.token_hex(16)
@@ -416,15 +534,31 @@ async def request_channel_pin(
     db.add(code_entry)
     await db.commit()
 
+    sent_live_telegram = False
+    if clean_channel == "telegram":
+        tg_chat = clean_handle.replace("tg:", "").strip()
+        if tg_chat.isdigit():
+            magic_url = f"{settings.frontend_public_url.rstrip('/')}/?channel=telegram&handle={clean_handle}&pin={raw_pin}"
+            sent_live_telegram = await send_telegram_message(
+                tg_chat,
+                (
+                    f"🔑 Aapka CareRakho Web Login PIN: {raw_pin} (15 min valid)\n"
+                    f"🆔 Telegram ID: {tg_chat}\n\n"
+                    f"1-Tap Auto-Login Link:\n{magic_url}"
+                ),
+                settings,
+            )
+
     msg = (
         f"Aapka CareRakho Web Login PIN hai: 🔑 {raw_pin} (valid for 15 mins).\n\n"
-        "Website par 'WhatsApp / Telegram PIN Login' chuniye aur ye code daalkar bina password ke turant login karein."
+        "Website par 'Chat PIN ⚡' chuniye aur ye code daalkar bina password ke turant login karein."
     )
     return {
         "status": "ok",
         "channel": clean_channel,
         "sender_handle": clean_handle,
         "is_new_user": is_new,
+        "sent_live_telegram": sent_live_telegram,
         "message": msg,
         "pin": raw_pin,
     }
@@ -437,30 +571,51 @@ async def login_with_channel_pin(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Verify 6-digit PIN requested via WhatsApp/Telegram and return authenticated session."""
-    clean_handle = payload.sender_handle.strip()
+    raw_handle = payload.sender_handle.strip()
     clean_channel = (
         payload.channel.strip().lower() if payload.channel in {"whatsapp", "telegram"} else "whatsapp"
     )
     clean_pin = payload.pin.strip()
 
-    if not clean_handle or not clean_pin:
-        raise HTTPException(
-            status_code=400, detail="Sender handle and 6-digit PIN are required."
-        )
+    if not clean_pin:
+        raise HTTPException(status_code=400, detail="6-digit PIN is required.")
 
-    codes = list(
-        (
-            await db.scalars(
-                select(ChannelLoginCode)
-                .where(
-                    ChannelLoginCode.sender_handle == clean_handle,
-                    ChannelLoginCode.channel == clean_channel,
-                    ChannelLoginCode.used_at.is_(None),
-                )
-                .order_by(ChannelLoginCode.created_at.desc())
-            )
-        ).all()
+    base_query = select(ChannelLoginCode).where(
+        ChannelLoginCode.channel == clean_channel,
+        ChannelLoginCode.used_at.is_(None),
     )
+
+    if raw_handle:
+        variants = normalize_channel_handle_variants(clean_channel, raw_handle)
+        usernames = [v.lstrip("@").lower() for v in variants]
+        # Also resolve linked handles / user IDs matching @username or handle variants
+        linked_rows = list(
+            (
+                await db.scalars(
+                    select(ChannelLink).where(
+                        ChannelLink.channel == clean_channel,
+                        (
+                            ChannelLink.sender_handle.in_(variants)
+                            | ChannelLink.external_username.in_(usernames)
+                        ),
+                    )
+                )
+            ).all()
+        )
+        for lr in linked_rows:
+            if lr.sender_handle not in variants:
+                variants.append(lr.sender_handle)
+        linked_user_ids = [lr.user_id for lr in linked_rows]
+
+        if linked_user_ids:
+            base_query = base_query.where(
+                ChannelLoginCode.sender_handle.in_(variants)
+                | ChannelLoginCode.user_id.in_(linked_user_ids)
+            )
+        else:
+            base_query = base_query.where(ChannelLoginCode.sender_handle.in_(variants))
+
+    codes = list((await db.scalars(base_query.order_by(ChannelLoginCode.created_at.desc()))).all())
 
     now = datetime.now(UTC)
     matched_entry: ChannelLoginCode | None = None
@@ -473,18 +628,29 @@ async def login_with_channel_pin(
             break
 
     if matched_entry is None:
-        raise HTTPException(status_code=401, detail="Invalid or expired 6-digit PIN.")
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired 6-digit PIN. Send 'LOGIN' to your CareRakho bot to get a fresh PIN.",
+        )
 
     matched_entry.used_at = now
     user = await db.get(User, matched_entry.user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="User account not found.")
 
-    profile = await db.scalar(
-        select(CareProfile)
-        .where(CareProfile.owner_user_id == user.id)
-        .order_by(CareProfile.created_at)
+    link = await db.scalar(
+        select(ChannelLink).where(
+            ChannelLink.channel == clean_channel,
+            ChannelLink.sender_handle == matched_entry.sender_handle,
+        )
     )
+    profile = await db.get(CareProfile, link.care_profile_id) if link else None
+    if profile is None:
+        profile = await db.scalar(
+            select(CareProfile)
+            .where(CareProfile.owner_user_id == user.id)
+            .order_by(CareProfile.created_at)
+        )
     profile_id = profile.id if profile else ""
 
     await record_audit_log(
@@ -494,7 +660,7 @@ async def login_with_channel_pin(
         action="channel_pin_login",
         resource_type="user",
         resource_id=user.id,
-        details={"channel": clean_channel, "sender_handle": clean_handle},
+        details={"channel": clean_channel, "sender_handle": matched_entry.sender_handle},
     )
     await db.commit()
 

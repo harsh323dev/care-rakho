@@ -1,11 +1,13 @@
 """Omnichannel WhatsApp, Telegram, Automated Voice Call, and MCP Tool Bridge routes."""
 
 import hashlib
+import hmac
 import re
 import secrets
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from fastapi import (
@@ -26,10 +28,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.telegram_client import (
+    get_effective_telegram_token,
+    normalize_channel_handle_variants,
+    remember_telegram_token,
+    send_telegram_message,
+)
 from app.db.models import (
     CareCircle,
     CareProfile,
     ChannelEvent,
+    ChannelLink,
     ChannelLoginCode,
     Document,
     DoseEvent,
@@ -62,27 +71,33 @@ class McpCallRequest(BaseModel):
     arguments: dict[str, Any] = {}
 
 
+class ChannelLinkCodeRequest(BaseModel):
+    """Generate a 6-digit code allowing a user to bind Telegram/WhatsApp to an existing CareProfile."""
+
+    actor_user_id: str
+    care_profile_id: str
+    channel: str = "telegram"
+
+
+class ManualChannelLinkRequest(BaseModel):
+    """Manually bind (or reassign) a Telegram ID or WhatsApp number to an owned CareProfile."""
+
+    actor_user_id: str
+    care_profile_id: str
+    channel: str = "telegram"
+    sender_handle: str
+
+
 async def _send_telegram_reply(
     chat_id: int | str, text: str, settings: Settings, override_token: str | None = None
 ) -> bool:
-    token = (override_token or settings.telegram_bot_token).strip()
-    if not token:
-        return False
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": text},
-            )
-            return resp.is_success
-    except Exception:
-        return False
+    return await send_telegram_message(chat_id, text, settings, override_token=override_token)
 
 
 async def _download_telegram_file(
     file_id: str, settings: Settings, override_token: str | None = None
 ) -> tuple[bytes, str] | None:
-    token = (override_token or settings.telegram_bot_token).strip()
+    token = get_effective_telegram_token(settings, override_token)
     if not token:
         return None
     try:
@@ -228,22 +243,43 @@ async def _resolve_channel_user_and_profile(
     channel: str,
     sender_handle: str,
     care_profile_id: str | None = None,
+    external_username: str | None = None,
+    display_hint: str | None = None,
 ) -> tuple[CareProfile, str, bool]:
     """Resolve an existing patient profile for this sender, or auto-onboard a new patient profile!"""
     clean_handle = sender_handle.strip()
     clean_channel = (
         channel.strip().lower() if channel in {"whatsapp", "telegram"} else "whatsapp"
     )
+    clean_username = (external_username or "").strip().lstrip("@").lower() or None
 
     if care_profile_id:
         prof = await db.get(CareProfile, care_profile_id)
         if prof is not None:
             return prof, prof.owner_user_id, False
 
+    variants = normalize_channel_handle_variants(clean_channel, clean_handle)
+
+    # 1. Explicit ChannelLink lookup takes top priority
+    link = await db.scalar(
+        select(ChannelLink).where(
+            ChannelLink.channel == clean_channel,
+            ChannelLink.sender_handle.in_(variants),
+        )
+    )
+    if link is not None:
+        prof = await db.get(CareProfile, link.care_profile_id)
+        if prof is not None:
+            if clean_username and link.external_username != clean_username:
+                link.external_username = clean_username
+                link.display_label = f"@{clean_username} ({clean_handle})"
+            return prof, link.user_id, False
+
+    # 2. Legacy User lookup (phone_masked or channel slug)
     clean_slug_suffix = re.sub(r"[^a-z0-9]", "", clean_handle.lower())[:24]
     user = await db.scalar(
         select(User).where(
-            (User.phone_masked == clean_handle)
+            User.phone_masked.in_(variants)
             | (User.slug == f"{clean_channel}-{clean_slug_suffix}")
         )
     )
@@ -254,19 +290,42 @@ async def _resolve_channel_user_and_profile(
             .order_by(CareProfile.created_at)
         )
         if prof is not None:
+            # Backfill ChannelLink so users can view and unlink this handle in UI
+            existing_link = await db.scalar(
+                select(ChannelLink).where(
+                    ChannelLink.channel == clean_channel,
+                    ChannelLink.sender_handle == clean_handle,
+                )
+            )
+            if existing_link is None and clean_handle not in {"+91-98XXXXXX10", "patient", "whatsapp-user"}:
+                db.add(
+                    ChannelLink(
+                        user_id=user.id,
+                        care_profile_id=prof.id,
+                        channel=clean_channel,
+                        sender_handle=clean_handle,
+                        external_username=clean_username,
+                        display_label=f"@{clean_username} ({clean_handle})" if clean_username else clean_handle,
+                    )
+                )
+                await db.flush()
             return prof, user.id, False
 
-    # Fallback to existing first profile only if sender handle is generic
+    # Fallback to existing first profile only if sender handle is generic simulator placeholder
     if clean_handle in {"+91-98XXXXXX10", "patient", "whatsapp-user"}:
         first_prof = await db.scalar(select(CareProfile).order_by(CareProfile.created_at))
         if first_prof is not None:
             return first_prof, first_prof.owner_user_id, False
 
-    # Auto-onboard new user directly from WhatsApp or Telegram
+    # 3. Auto-onboard new user directly from WhatsApp or Telegram
     slug = f"{clean_channel}-{clean_slug_suffix or secrets.token_hex(4)}"
+    friendly_name = (
+        (display_hint or "").strip()
+        or (f"@{clean_username}" if clean_username else f"Patient ({clean_handle})")
+    )
     new_user = User(
         slug=slug,
-        display_name=f"Patient ({clean_handle})",
+        display_name=friendly_name[:120],
         preferred_language="hinglish",
         phone_masked=clean_handle,
     )
@@ -288,7 +347,77 @@ async def _resolve_channel_user_and_profile(
     )
     db.add(new_prof)
     await db.flush()
+
+    db.add(
+        ChannelLink(
+            user_id=new_user.id,
+            care_profile_id=new_prof.id,
+            channel=clean_channel,
+            sender_handle=clean_handle,
+            external_username=clean_username,
+            display_label=f"@{clean_username} ({clean_handle})" if clean_username else clean_handle,
+        )
+    )
+    await db.flush()
     return new_prof, new_user.id, True
+
+
+async def _detach_channel_handle(
+    db: AsyncSession,
+    channel: str,
+    sender_handle: str,
+) -> int:
+    """Completely unlink a Telegram/WhatsApp handle from any existing User/CareProfile."""
+    variants = normalize_channel_handle_variants(channel, sender_handle)
+    existing_links = list(
+        (
+            await db.scalars(
+                select(ChannelLink).where(
+                    ChannelLink.channel == channel,
+                    ChannelLink.sender_handle.in_(variants),
+                )
+            )
+        ).all()
+    )
+    removed = len(existing_links)
+    for lk in existing_links:
+        await db.delete(lk)
+
+    clean_slug_suffix = re.sub(r"[^a-z0-9]", "", sender_handle.lower())[:24]
+    legacy_users = list(
+        (
+            await db.scalars(
+                select(User).where(
+                    User.phone_masked.in_(variants)
+                    | (User.slug == f"{channel}-{clean_slug_suffix}")
+                )
+            )
+        ).all()
+    )
+    for u in legacy_users:
+        if u.phone_masked in variants:
+            u.phone_masked = "unlinked"
+        if u.slug.startswith(f"{channel}-"):
+            u.slug = f"unlinked-{str(uuid4())[:8]}"
+
+    # Expire any active login PINs bound to the unlinked handle
+    now = datetime.now(UTC)
+    active_codes = list(
+        (
+            await db.scalars(
+                select(ChannelLoginCode).where(
+                    ChannelLoginCode.channel == channel,
+                    ChannelLoginCode.sender_handle.in_(variants),
+                    ChannelLoginCode.used_at.is_(None),
+                )
+            )
+        ).all()
+    )
+    for c in active_codes:
+        c.used_at = now
+
+    await db.flush()
+    return removed + len(legacy_users)
 
 
 def _maybe_generate_channel_pin(
@@ -328,6 +457,182 @@ async def _resolve_default_profile(
         raise HTTPException(status_code=404, detail="No CareProfile found.")
     return prof, prof.owner_user_id
 
+
+
+@router.get("/channels/links")
+async def list_channel_links(
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """List Telegram and WhatsApp handles linked to profiles owned by the active user."""
+    owned_profiles = list(
+        (
+            await db.scalars(
+                select(CareProfile).where(CareProfile.owner_user_id == actor_user_id)
+            )
+        ).all()
+    )
+    profile_map = {p.id: p for p in owned_profiles}
+    profile_ids = list(profile_map.keys())
+
+    links: list[ChannelLink] = []
+    if profile_ids:
+        links = list(
+            (
+                await db.scalars(
+                    select(ChannelLink)
+                    .where(
+                        (ChannelLink.user_id == actor_user_id)
+                        | ChannelLink.care_profile_id.in_(profile_ids)
+                    )
+                    .order_by(ChannelLink.created_at.desc())
+                )
+            ).all()
+        )
+
+    # Also backfill legacy phone_masked handle if it looks like a channel handle and no ChannelLink exists yet
+    user = await db.get(User, actor_user_id)
+    if (
+        user is not None
+        and user.phone_masked
+        and user.phone_masked not in {"unlinked", ""}
+        and "@" not in user.phone_masked
+        and owned_profiles
+        and not any(lk.sender_handle == user.phone_masked for lk in links)
+    ):
+        inferred_channel = "telegram" if user.phone_masked.startswith("tg:") else "whatsapp"
+        existing_global = await db.scalar(
+            select(ChannelLink).where(
+                ChannelLink.channel == inferred_channel,
+                ChannelLink.sender_handle == user.phone_masked,
+            )
+        )
+        if existing_global is None:
+            new_lk = ChannelLink(
+                user_id=user.id,
+                care_profile_id=owned_profiles[0].id,
+                channel=inferred_channel,
+                sender_handle=user.phone_masked,
+                display_label=user.phone_masked,
+            )
+            db.add(new_lk)
+            await db.commit()
+            links.append(new_lk)
+
+    return {
+        "links": [
+            {
+                "id": lk.id,
+                "channel": lk.channel,
+                "sender_handle": lk.sender_handle,
+                "external_username": lk.external_username,
+                "display_label": lk.display_label or lk.sender_handle,
+                "care_profile_id": lk.care_profile_id,
+                "care_profile_name": (
+                    profile_map[lk.care_profile_id].display_name
+                    if lk.care_profile_id in profile_map
+                    else "CareProfile"
+                ),
+                "created_at": lk.created_at.isoformat(),
+            }
+            for lk in links
+        ]
+    }
+
+
+@router.post("/channels/links/code")
+async def create_channel_link_code(
+    payload: ChannelLinkCodeRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Generate a 6-digit /link code so a user can bind their Telegram bot to an existing profile."""
+    profile = await assert_profile_access(
+        db, payload.actor_user_id, payload.care_profile_id, required_permission="can_view_adherence"
+    )
+    if profile.owner_user_id != payload.actor_user_id:
+        raise HTTPException(status_code=403, detail="Only the profile owner can link a messaging handle.")
+
+    raw_code = f"{secrets.randbelow(900000) + 100000}"
+    salt = secrets.token_hex(16)
+    db.add(
+        ChannelLoginCode(
+            user_id=payload.actor_user_id,
+            channel="link_telegram",
+            sender_handle=profile.id,
+            code_hash=_hash_password(raw_code, salt),
+            salt=salt,
+            expires_at=datetime.now(UTC) + timedelta(minutes=15),
+        )
+    )
+    await db.commit()
+    return {
+        "link_code": raw_code,
+        "command": f"/link {raw_code}",
+        "care_profile_id": profile.id,
+        "care_profile_name": profile.display_name,
+        "expires_in_minutes": 15,
+    }
+
+
+@router.post("/channels/links/manual")
+async def link_channel_manually(
+    payload: ManualChannelLinkRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Manually attach (and move from any previous profile) a Telegram ID or phone to an owned CareProfile."""
+    profile = await assert_profile_access(
+        db, payload.actor_user_id, payload.care_profile_id, required_permission="can_view_adherence"
+    )
+    if profile.owner_user_id != payload.actor_user_id:
+        raise HTTPException(status_code=403, detail="Only the profile owner can link a messaging handle.")
+
+    clean_channel = payload.channel if payload.channel in {"whatsapp", "telegram"} else "telegram"
+    raw = payload.sender_handle.strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Handle or phone number is required.")
+
+    canonical = f"tg:{raw.lstrip('@')}" if clean_channel == "telegram" and raw.lstrip("@").isdigit() else raw
+    await _detach_channel_handle(db, clean_channel, canonical)
+
+    link = ChannelLink(
+        user_id=payload.actor_user_id,
+        care_profile_id=profile.id,
+        channel=clean_channel,
+        sender_handle=canonical,
+        external_username=raw.lstrip("@").lower() if clean_channel == "telegram" and not raw.lstrip("@").isdigit() else None,
+        display_label=canonical,
+    )
+    db.add(link)
+    await db.commit()
+    return {
+        "status": "linked",
+        "link_id": link.id,
+        "channel": clean_channel,
+        "sender_handle": canonical,
+        "care_profile_id": profile.id,
+    }
+
+
+@router.delete("/channels/links/{link_id}")
+async def unlink_channel(
+    link_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Unlink a Telegram or WhatsApp handle from a CareProfile so it can be linked elsewhere."""
+    link = await db.get(ChannelLink, link_id)
+    if link is None:
+        raise HTTPException(status_code=404, detail="Linked channel not found.")
+
+    profile = await db.get(CareProfile, link.care_profile_id)
+    if link.user_id != actor_user_id and (profile is None or profile.owner_user_id != actor_user_id):
+        raise HTTPException(status_code=403, detail="Only the account owner can unlink this handle.")
+
+    channel = link.channel
+    handle = link.sender_handle
+    await _detach_channel_handle(db, channel, handle)
+    await db.commit()
+    return {"status": "unlinked", "channel": channel, "sender_handle": handle}
 
 
 @router.get("/profiles/{care_profile_id}/channels")
@@ -583,6 +888,18 @@ async def dispatch_reminder_or_escalate(
     db.add(reminder_ev)
     await db.flush()
 
+    if clean_channel == "telegram" and not should_escalate_call:
+        tg_link = await db.scalar(
+            select(ChannelLink).where(
+                ChannelLink.care_profile_id == payload.care_profile_id,
+                ChannelLink.channel == "telegram",
+            )
+        )
+        if tg_link is not None:
+            tg_chat = tg_link.sender_handle.replace("tg:", "").strip()
+            if tg_chat.isdigit():
+                await _send_telegram_reply(tg_chat, f"⏰ CareRakho Reminder:\n{reminder_text}", settings)
+
     call_event_payload = None
     if should_escalate_call:
         if prior_unanswered is not None:
@@ -661,7 +978,10 @@ async def telegram_webhook(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Receive real Telegram Bot updates (text, voice notes, Rx photos) and reply via Bot API."""
-    effective_token = (bot_token or token or settings.telegram_bot_token).strip()
+    explicit_token = (bot_token or token or "").strip()
+    if explicit_token:
+        remember_telegram_token(explicit_token)
+    effective_token = get_effective_telegram_token(settings, explicit_token)
 
     update = await request.json()
     msg = update.get("message") or update.get("edited_message") or {}
@@ -670,8 +990,96 @@ async def telegram_webhook(
         return {"ok": True, "ignored": True}
 
     sender = f"tg:{chat_id}"
+    msg_from = msg.get("from") or {}
+    tg_username = str(msg_from.get("username") or "").strip().lstrip("@").lower() or None
+    tg_full_name = " ".join(
+        part for part in [str(msg_from.get("first_name") or "").strip(), str(msg_from.get("last_name") or "").strip()] if part
+    ).strip()
+
+    text = str(msg.get("text") or msg.get("caption") or "").strip()
+
+    # Command 1: /unlink -> detach this Telegram account from its current CareProfile immediately
+    if text.lower().startswith("/unlink"):
+        await _detach_channel_handle(db, "telegram", sender)
+        await db.commit()
+        unlink_msg = (
+            "✅ Aapka Telegram is CareRakho profile se unlink ho gaya hai.\n\n"
+            "• Naya profile shuru karne ke liye /start bhejein.\n"
+            "• Apne web email account se jodne ke liye website ke 'Bot & Call' tab se 6-digit Link Code lekar '/link 123456' bhejein."
+        )
+        await _send_telegram_reply(chat_id, unlink_msg, settings, override_token=effective_token)
+        return {"ok": True, "status": "unlinked", "reply": unlink_msg}
+
+    # Command 2: /link <code> -> link this Telegram chat directly to an existing CareProfile using web-generated 6-digit code
+    if text.lower().startswith("/link"):
+        parts = text.split()
+        link_code = parts[1].strip() if len(parts) > 1 else ""
+        if not link_code:
+            help_link = (
+                "Kripya CareRakho website par Sign In karke 'Bot & Call -> Link Telegram' se 6-digit code lein "
+                "aur aise bhejein: /link 123456"
+            )
+            await _send_telegram_reply(chat_id, help_link, settings, override_token=effective_token)
+            return {"ok": True, "reply": help_link}
+
+        now = datetime.now(UTC)
+        candidates = list(
+            (
+                await db.scalars(
+                    select(ChannelLoginCode)
+                    .where(
+                        ChannelLoginCode.channel == "link_telegram",
+                        ChannelLoginCode.used_at.is_(None),
+                    )
+                    .order_by(ChannelLoginCode.created_at.desc())
+                )
+            ).all()
+        )
+        matched_link_code: ChannelLoginCode | None = None
+        for c in candidates:
+            exp = c.expires_at if c.expires_at.tzinfo else c.expires_at.replace(tzinfo=UTC)
+            if exp < now:
+                continue
+            if hmac.compare_digest(_hash_password(link_code, c.salt), c.code_hash):
+                matched_link_code = c
+                break
+
+        if matched_link_code is None:
+            bad_link_msg = "❌ Yeh Link Code galat hai ya expire ho gaya hai. Website se naya code generate karein."
+            await _send_telegram_reply(chat_id, bad_link_msg, settings, override_token=effective_token)
+            return {"ok": False, "reply": bad_link_msg}
+
+        target_profile = await db.get(CareProfile, matched_link_code.sender_handle)
+        if target_profile is None:
+            return {"ok": False, "reply": "Target profile not found."}
+
+        matched_link_code.used_at = now
+        await _detach_channel_handle(db, "telegram", sender)
+        db.add(
+            ChannelLink(
+                user_id=matched_link_code.user_id,
+                care_profile_id=target_profile.id,
+                channel="telegram",
+                sender_handle=sender,
+                external_username=tg_username,
+                display_label=f"@{tg_username} ({chat_id})" if tg_username else sender,
+            )
+        )
+        await db.commit()
+        linked_msg = (
+            f"🎉 Badhai ho! Aapka Telegram ab '{target_profile.display_name}' ke CareRakho profile se jud gaya hai.\n\n"
+            "Ab aap yahan prescription photo bhej sakte hain, dawai poochh sakte hain, ya 'LOGIN' likhkar web PIN paa sakte hain."
+        )
+        await _send_telegram_reply(chat_id, linked_msg, settings, override_token=effective_token)
+        return {"ok": True, "status": "linked", "care_profile_id": target_profile.id, "reply": linked_msg}
+
     profile, owner_id, is_new = await _resolve_channel_user_and_profile(
-        db, "telegram", sender, care_profile_id
+        db,
+        "telegram",
+        sender,
+        care_profile_id,
+        external_username=tg_username,
+        display_hint=tg_full_name or None,
     )
 
     if msg.get("photo"):
@@ -695,17 +1103,16 @@ async def telegram_webhook(
             )
             return {"ok": True, **res}
 
-    text = str(msg.get("text") or msg.get("caption") or "").strip()
-
     # Explicit /start handler for fresh Telegram users
     if text.lower().startswith("/start"):
         start_msg = (
             f"Namaste {profile.display_name}! 🙏 Swagatam CareRakho Health Bot par.\n\n"
-            "Aapka account automatically link ho gaya hai! Aap yahan bina kisi app ke apni sehat ka khayal rakh sakte hain:\n"
+            "Aapka Telegram profile ready hai! Aap yahan seedha use kar sakte hain:\n"
             "💊 Dawai ke bare mein poochhein: 'Aaj kaunsi dawai leni hai?' ya 'Abhi khana khalu?'\n"
-            "📸 Apni nayi parchi (prescription) ki photo yahan camera se bhej sakte hain\n"
-            "🔑 Caretaker Web Portal PIN ke liye 'LOGIN' likhkar bhejein\n\n"
-            "Bataiye, aaj main aapki kya madad kar sakta hoon?"
+            "📸 Apni parchi (prescription) ki photo camera se bhejein\n"
+            "🔑 Website Dashboard open karne ke liye 'LOGIN' likhein\n"
+            "🔗 Kisi aur profile se jodne/hatane ke liye '/unlink' ya '/link <code>' use karein\n\n"
+            f"🆔 Aapka Telegram ID: {chat_id}"
         )
         db.add(
             ChannelEvent(
@@ -727,10 +1134,13 @@ async def telegram_webhook(
 
     generated_pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, text)
     if generated_pin:
+        magic_url = f"{settings.frontend_public_url.rstrip('/')}/?channel=telegram&handle={sender}&pin={generated_pin}"
         reply_msg = (
-            f"Aapka CareRakho Web Login PIN: 🔑 {generated_pin} (valid for 15 mins).\n\n"
-            "CareRakho website (care-rakho.vercel.app) par 'Chat PIN ⚡' chuniye "
-            "aur ye code daalkar bina password ke turant dashboard open karein!"
+            f"🔑 CareRakho Web Login PIN: {generated_pin}\n"
+            f"🆔 Telegram ID: {chat_id} ({sender})\n"
+            f"👤 Profile: {profile.display_name}\n\n"
+            f"⚡ 1-Tap Auto Login Link (is par click karein):\n{magic_url}\n\n"
+            "Ya CareRakho website par 'Chat PIN ⚡' mein jakar bas yeh 6-digit PIN daalein (15 min valid)."
         )
         db.add(
             ChannelEvent(
