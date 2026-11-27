@@ -998,25 +998,25 @@ async def telegram_webhook(
 
     text = str(msg.get("text") or msg.get("caption") or "").strip()
 
-    # Command 1: /unlink -> detach this Telegram account from its current CareProfile immediately
-    if text.lower().startswith("/unlink"):
+    # Command 1: /unlink (or "unlink") -> detach this Telegram account from its current CareProfile immediately
+    if text.lower().startswith("/unlink") or text.lower().strip() == "unlink":
         await _detach_channel_handle(db, "telegram", sender)
         await db.commit()
         unlink_msg = (
             "✅ Aapka Telegram is CareRakho profile se unlink ho gaya hai.\n\n"
             "• Naya profile shuru karne ke liye /start bhejein.\n"
-            "• Apne web email account se jodne ke liye website ke 'Bot & Call' tab se 6-digit Link Code lekar '/link 123456' bhejein."
+            "• Apne web email account se jodne ke liye website ke 'Telegram, Bot & Calls' tab se 6-digit Link Code lekar '/link 123456' bhejein."
         )
         await _send_telegram_reply(chat_id, unlink_msg, settings, override_token=effective_token)
         return {"ok": True, "status": "unlinked", "reply": unlink_msg}
 
-    # Command 2: /link <code> -> link this Telegram chat directly to an existing CareProfile using web-generated 6-digit code
-    if text.lower().startswith("/link"):
+    # Command 2: /link <code> (or "link 123456") -> link this Telegram chat directly to an existing CareProfile
+    if text.lower().startswith("/link") or re.match(r"^link\s+\d{6}$", text.lower()):
         parts = text.split()
         link_code = parts[1].strip() if len(parts) > 1 else ""
         if not link_code:
             help_link = (
-                "Kripya CareRakho website par Sign In karke 'Bot & Call -> Link Telegram' se 6-digit code lein "
+                "Kripya CareRakho website par Sign In karke 'Telegram, Bot & Calls -> Link Telegram' se 6-digit code lein "
                 "aur aise bhejein: /link 123456"
             )
             await _send_telegram_reply(chat_id, help_link, settings, override_token=effective_token)

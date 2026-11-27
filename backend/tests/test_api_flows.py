@@ -297,6 +297,8 @@ async def test_open_source_auth_onboarding_and_manual_rx_flow(
         },
     )
     assert reset.status_code == 200
+    assert reset.json().get("token")
+    assert reset.json()["user"]["email"] == "harsh.real@example.com"
 
     old_login = await api_client.post(
         "/api/v1/auth/login",
@@ -669,6 +671,48 @@ async def test_telegram_pin_variants_link_unlink_and_no_unauth_demo_leak(
         "/api/v1/channels/links", params={"actor_user_id": main_user_id}
     )
     assert links_after.json()["links"] == []
+
+    # 5. Re-link via "link <code>" (without slash) and unlink via Telegram "/unlink" command
+    link_code_2 = (
+        await api_client.post(
+            "/api/v1/channels/links/code",
+            json={
+                "actor_user_id": main_user_id,
+                "care_profile_id": main_profile_id,
+                "channel": "telegram",
+            },
+        )
+    ).json()["link_code"]
+    relink = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 99887766},
+                "from": {"id": 99887766, "username": "harsh_tg", "first_name": "Harsh"},
+                "text": f"link {link_code_2}",
+            }
+        },
+    )
+    assert relink.status_code == 200
+    assert relink.json()["status"] == "linked"
+
+    tg_unlink = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 99887766},
+                "from": {"id": 99887766, "username": "harsh_tg", "first_name": "Harsh"},
+                "text": "/unlink",
+            }
+        },
+    )
+    assert tg_unlink.status_code == 200
+    assert tg_unlink.json()["status"] == "unlinked"
+
+    links_final = await api_client.get(
+        "/api/v1/channels/links", params={"actor_user_id": main_user_id}
+    )
+    assert links_final.json()["links"] == []
 
 
 @pytest.mark.asyncio

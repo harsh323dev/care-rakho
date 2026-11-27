@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertOctagon,
   Bot,
+  Clock,
   HeartPulse,
   Link2,
   LogIn,
@@ -56,6 +57,9 @@ export function CareRakhoApp() {
   const [channelEvents, setChannelEvents] = useState<ChannelEventItem[]>([]);
   const [channelLinks, setChannelLinks] = useState<ChannelLinkItem[]>([]);
   const [magicLinkBanner, setMagicLinkBanner] = useState<string | null>(null);
+  const [idleMinutes, setIdleMinutes] = useState<5 | 15 | 30>(15);
+  const [idleWarningSeconds, setIdleWarningSeconds] = useState<number | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
   const initialRoutedRef = useRef(false);
 
   const loadAll = useCallback(
@@ -187,6 +191,11 @@ export function CareRakhoApp() {
   useEffect(() => {
     async function bootSession() {
       if (typeof window !== "undefined") {
+        const savedMinutes = Number(window.localStorage.getItem("carerakho_idle_minutes") || "15");
+        if (savedMinutes === 5 || savedMinutes === 15 || savedMinutes === 30) {
+          setIdleMinutes(savedMinutes);
+        }
+
         const params = new URLSearchParams(window.location.search);
         const urlPin = params.get("pin");
         const urlChannel = params.get("channel") || "telegram";
@@ -205,13 +214,29 @@ export function CareRakhoApp() {
           });
           if (res.ok) {
             const data = await res.json();
+            const now = Date.now();
+            lastActivityRef.current = now;
             window.localStorage.setItem("carerakho_token", data.token);
+            window.localStorage.setItem("carerakho_last_activity", String(now));
             setMagicLinkBanner(`Signed in automatically via ${urlChannel}!`);
             await loadAll(data.user.slug, data.care_profile_id || undefined, data.token, true);
             return;
           } else {
             setMagicLinkBanner("That Telegram login link expired. Send 'LOGIN' in Telegram for a fresh link.");
           }
+        }
+
+        // Enforce privacy inactivity timeout across tab close/reopen
+        const storedToken = window.localStorage.getItem("carerakho_token");
+        const storedActivity = Number(window.localStorage.getItem("carerakho_last_activity") || "0");
+        const timeoutMs =
+          (savedMinutes === 5 || savedMinutes === 15 || savedMinutes === 30 ? savedMinutes : 15) *
+          60 *
+          1000;
+        if (storedToken && storedActivity > 0 && Date.now() - storedActivity >= timeoutMs) {
+          window.localStorage.removeItem("carerakho_token");
+          window.localStorage.removeItem("carerakho_last_activity");
+          setMagicLinkBanner("Signed out automatically after inactivity to protect your health privacy.");
         }
       }
       await loadAll();
@@ -453,26 +478,35 @@ export function CareRakhoApp() {
     await loadAll(actorSlugOrId, selectedProfileId);
   }
 
-  async function handleAuthenticated(
-    token: string,
-    user: { id: string; slug: string; display_name: string }
-  ) {
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem("carerakho_token", token);
-    }
-    setAuthToken(token);
-    setActorSlugOrId(user.slug);
-    setSelectedProfileId("");
-    setLastVoiceReply(null);
-    setMagicLinkBanner(null);
-    await loadAll(user.slug, undefined, token, true);
-  }
+  const handleAuthenticated = useCallback(
+    async (
+      token: string,
+      user: { id: string; slug: string; display_name: string }
+    ) => {
+      const now = Date.now();
+      lastActivityRef.current = now;
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("carerakho_token", token);
+        window.localStorage.setItem("carerakho_last_activity", String(now));
+      }
+      setAuthToken(token);
+      setActorSlugOrId(user.slug);
+      setSelectedProfileId("");
+      setLastVoiceReply(null);
+      setIdleWarningSeconds(null);
+      setMagicLinkBanner(null);
+      await loadAll(user.slug, undefined, token, true);
+    },
+    [loadAll]
+  );
 
-  async function handleSignOut() {
+  const handleSignOut = useCallback((notice?: string) => {
     if (typeof window !== "undefined") {
       window.localStorage.removeItem("carerakho_token");
+      window.localStorage.removeItem("carerakho_last_activity");
     }
     setProfileMenuOpen(false);
+    setIdleWarningSeconds(null);
     setAuthToken(null);
     setFamilyOverview(null);
     setSelectedProfileId("");
@@ -484,7 +518,71 @@ export function CareRakhoApp() {
     setActorSlugOrId("");
     setLastVoiceReply(null);
     initialRoutedRef.current = false;
-  }
+    if (notice) {
+      setMagicLinkBanner(notice);
+    }
+  }, []);
+
+  const resetActivityTimer = useCallback(() => {
+    const now = Date.now();
+    lastActivityRef.current = now;
+    setIdleWarningSeconds(null);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("carerakho_last_activity", String(now));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authToken || !familyOverview?.active_actor) return;
+
+    const timeoutMs = idleMinutes * 60 * 1000;
+    const warningMs = 60 * 1000;
+    let lastTouchWrite = 0;
+
+    const recordActivity = () => {
+      const now = Date.now();
+      lastActivityRef.current = now;
+      if (now - lastTouchWrite > 5000) {
+        lastTouchWrite = now;
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem("carerakho_last_activity", String(now));
+        }
+      }
+      setIdleWarningSeconds((prev) => (prev !== null ? null : prev));
+    };
+
+    const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click"] as const;
+    events.forEach((ev) => window.addEventListener(ev, recordActivity, { passive: true }));
+
+    const checkIdle = () => {
+      const storedActivity = Number(window.localStorage.getItem("carerakho_last_activity") || "0");
+      const effectiveLast = Math.max(lastActivityRef.current, storedActivity);
+      const elapsed = Date.now() - effectiveLast;
+      const remaining = timeoutMs - elapsed;
+
+      if (remaining <= 0) {
+        handleSignOut("Signed out automatically after inactivity to protect your health privacy.");
+      } else if (remaining <= warningMs) {
+        setIdleWarningSeconds(Math.ceil(remaining / 1000));
+      } else {
+        setIdleWarningSeconds(null);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        checkIdle();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    const interval = window.setInterval(checkIdle, 1000);
+
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, recordActivity));
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearInterval(interval);
+    };
+  }, [authToken, familyOverview?.active_actor, idleMinutes, handleSignOut]);
 
   async function handleVerifyPrescription(
     rx: PrescriptionItem,
@@ -615,7 +713,7 @@ export function CareRakhoApp() {
                 </button>
                 <button
                   type="button"
-                  onClick={handleSignOut}
+                  onClick={() => handleSignOut()}
                   className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-rose-600 px-3 text-xs font-bold text-white shadow-sm transition hover:bg-rose-700"
                 >
                   <LogOut className="h-4 w-4" /> Log Out
@@ -853,6 +951,7 @@ export function CareRakhoApp() {
                 onDispatchReminder={handleDispatchChannelReminder}
                 onGenerateLinkCode={handleGenerateLinkCode}
                 onUnlinkChannel={handleUnlinkChannel}
+                onRefresh={() => loadAll(actorSlugOrId, selectedProfileId)}
                 onOpenAuthModal={() => setAuthModalOpen(true)}
               />
             )}
@@ -975,6 +1074,40 @@ export function CareRakhoApp() {
           )}
         </div>
 
+        {/* Privacy Auto-Logout Timer Selector */}
+        <div className="mt-3 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+              <Clock className="h-3.5 w-3.5 text-teal-700" /> Auto-Logout on Inactivity
+            </span>
+            <div className="flex gap-1">
+              {([5, 15, 30] as const).map((mins) => (
+                <button
+                  key={mins}
+                  type="button"
+                  onClick={() => {
+                    setIdleMinutes(mins);
+                    if (typeof window !== "undefined") {
+                      window.localStorage.setItem("carerakho_idle_minutes", String(mins));
+                    }
+                    resetActivityTimer();
+                  }}
+                  className={`rounded-lg px-2 py-1 text-[11px] font-bold transition ${
+                    idleMinutes === mins
+                      ? "bg-teal-700 text-white"
+                      : "bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100"
+                  }`}
+                >
+                  {mins}m
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="mt-1 text-[11px] text-slate-500">
+            Locks automatically after {idleMinutes} mins idle (with 60s warning) to protect patient records.
+          </p>
+        </div>
+
         <div className="mt-4 space-y-2">
           <button
             type="button"
@@ -999,9 +1132,50 @@ export function CareRakhoApp() {
           <button
             type="button"
             className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl bg-rose-600 px-4 py-2 text-sm font-bold text-white shadow-sm transition hover:bg-rose-700"
-            onClick={handleSignOut}
+            onClick={() => handleSignOut()}
           >
             <LogOut className="h-4 w-4" /> Log Out
+          </button>
+        </div>
+      </Modal>
+
+      {/* Privacy Inactivity Countdown Warning Modal */}
+      <Modal
+        open={idleWarningSeconds !== null}
+        onClose={resetActivityTimer}
+        className="max-w-md border-2 border-amber-400"
+      >
+        <div className="flex items-center gap-3 pr-8 text-amber-800">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-800">
+            <Clock className="h-5 w-5" />
+          </div>
+          <div>
+            <h2 className="text-lg font-extrabold text-slate-900">
+              Privacy Auto-Logout Warning
+            </h2>
+            <p className="text-xs font-semibold text-amber-900">
+              Signing out in {idleWarningSeconds ?? 0}s due to inactivity
+            </p>
+          </div>
+        </div>
+        <p className="mt-3 text-sm text-slate-600">
+          For your family&apos;s health privacy, CareRakho locks idle sessions after {idleMinutes} minutes.
+          Tap below to stay signed in.
+        </p>
+        <div className="mt-4 flex gap-2">
+          <button
+            type="button"
+            onClick={resetActivityTimer}
+            className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-2xl bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800"
+          >
+            Stay Signed In
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSignOut("Signed out for privacy.")}
+            className="inline-flex min-h-[44px] items-center justify-center rounded-2xl border border-rose-200 bg-rose-50 px-4 text-sm font-bold text-rose-800 hover:bg-rose-100"
+          >
+            Log Out Now
           </button>
         </div>
       </Modal>

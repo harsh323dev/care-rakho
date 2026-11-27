@@ -348,8 +348,9 @@ async def request_password_reset(
 async def reset_password(
     payload: ResetPasswordRequest,
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Verify a 6-digit reset code and store a fresh salted PBKDF2-SHA256 password hash."""
+    """Verify a 6-digit reset code, store a fresh salted PBKDF2-SHA256 hash, and issue a session token."""
     clean_email = payload.email.strip().lower()
     if len(payload.new_password) < 6:
         raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
@@ -383,12 +384,29 @@ async def reset_password(
     if matched_token is None:
         raise HTTPException(status_code=400, detail="Invalid or expired reset code.")
 
+    user = await db.get(User, cred.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User account not found.")
+
     new_salt = secrets.token_hex(16)
     cred.salt = new_salt
     cred.password_hash = _hash_password(payload.new_password, new_salt)
     matched_token.used_at = now
     await db.commit()
-    return {"status": "ok", "message": "Password updated cleanly. You can sign in now."}
+
+    token = _sign_token(user.id, user.slug, settings.app_secret_key)
+    return {
+        "status": "ok",
+        "message": "Password updated cleanly.",
+        "token": token,
+        "user": {
+            "id": user.id,
+            "slug": user.slug,
+            "display_name": user.display_name,
+            "preferred_language": user.preferred_language,
+            "email": clean_email,
+        },
+    }
 
 
 @router.get("/me")

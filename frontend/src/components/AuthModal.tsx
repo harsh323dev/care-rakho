@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { KeyRound, MessageSquare, ShieldCheck, Sparkles } from "lucide-react";
+import { Eye, EyeOff, KeyRound, MessageSquare, ShieldCheck, Sparkles } from "lucide-react";
 import { Modal } from "@/components/Modal";
 import type { AppLanguage } from "@/lib/types";
 
@@ -37,6 +37,8 @@ export function AuthPanel({
   const [resetRequested, setResetRequested] = useState(false);
   const [resetCode, setResetCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
 
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -46,8 +48,13 @@ export function AuthPanel({
     setMode(next);
     setError(null);
     setInfoMsg(null);
+    setPassword("");
+    setShowPassword(false);
+    setShowNewPassword(false);
     if (next !== "forgot") {
       setResetRequested(false);
+      setResetCode("");
+      setNewPassword("");
     }
   }
 
@@ -158,9 +165,17 @@ export function AuthPanel({
         }
         setResetCode("");
         setNewPassword("");
+        setPassword("");
         setResetRequested(false);
+        setShowNewPassword(false);
+        setShowPassword(false);
+        if (data.token && data.user) {
+          await onAuthenticated(data.token, data.user);
+          onClose?.();
+          return;
+        }
         setMode("login");
-        setInfoMsg("Password updated cleanly! Sign in with your email and new password.");
+        setInfoMsg("Password updated cleanly! Enter your new password to sign in.");
         return;
       }
 
@@ -398,6 +413,7 @@ export function AuthPanel({
             <input
               type="email"
               required
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
@@ -406,14 +422,25 @@ export function AuthPanel({
           </label>
           <label className="block">
             <span className="text-xs font-semibold text-slate-700">Password *</span>
-            <input
-              type="password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Your password"
-              className={inputCls}
-            />
+            <div className="relative mt-1">
+              <input
+                type={showPassword ? "text" : "password"}
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Your password"
+                className="flex min-h-[44px] w-full min-w-0 rounded-xl border border-slate-300 bg-white py-2 pr-10 pl-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+              />
+              <button
+                type="button"
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                onClick={() => setShowPassword((prev) => !prev)}
+                className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500 hover:text-slate-800"
+              >
+                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
           </label>
 
           <button
@@ -469,15 +496,26 @@ export function AuthPanel({
             </label>
             <label className="block">
               <span className="text-xs font-semibold text-slate-700">Password (min 6 chars) *</span>
-              <input
-                type="password"
-                required
-                minLength={6}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Min 6 characters"
-                className={inputCls}
-              />
+              <div className="relative mt-1">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Min 6 characters"
+                  className="flex min-h-[44px] w-full min-w-0 rounded-xl border border-slate-300 bg-white py-2 pr-10 pl-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+                />
+                <button
+                  type="button"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500 hover:text-slate-800"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
             </label>
           </div>
 
@@ -557,15 +595,26 @@ export function AuthPanel({
 
               <label className="block">
                 <span className="text-xs font-semibold text-slate-700">New Password *</span>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Min 6 characters"
-                  className={inputCls}
-                />
+                <div className="relative mt-1">
+                  <input
+                    type={showNewPassword ? "text" : "password"}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Min 6 characters"
+                    className="flex min-h-[44px] w-full min-w-0 rounded-xl border border-slate-300 bg-white py-2 pr-10 pl-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+                  />
+                  <button
+                    type="button"
+                    aria-label={showNewPassword ? "Hide new password" : "Show new password"}
+                    onClick={() => setShowNewPassword((prev) => !prev)}
+                    className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500 hover:text-slate-800"
+                  >
+                    {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </label>
             </>
           )}

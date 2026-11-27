@@ -13,6 +13,7 @@ import {
   PhoneForwarded,
   PhoneIncoming,
   PhoneOff,
+  RefreshCw,
   Send,
   ShieldAlert,
   Sparkles,
@@ -47,6 +48,7 @@ interface ChannelsTabProps {
     careProfileId: string
   ) => Promise<{ link_code?: string; command?: string; error?: string }>;
   onUnlinkChannel?: (linkId: string) => Promise<void>;
+  onRefresh?: () => Promise<void>;
   onOpenAuthModal?: () => void;
 }
 
@@ -70,6 +72,7 @@ export function ChannelsTab({
   onDispatchReminder,
   onGenerateLinkCode,
   onUnlinkChannel,
+  onRefresh,
   onOpenAuthModal,
 }: ChannelsTabProps) {
   const [channel, setChannel] = useState<"whatsapp" | "telegram">("telegram");
@@ -586,31 +589,51 @@ export function ChannelsTab({
         <div className="space-y-4 lg:col-span-5">
           {/* 0. Link / Unlink Real Telegram & WhatsApp Numbers */}
           <section className="rounded-3xl border border-sky-200/80 bg-gradient-to-br from-sky-50/70 to-white p-4 shadow-sm">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sky-950">
                 <Link2 className="h-4 w-4 text-sky-700" />
                 <h3 className="text-sm font-bold">Linked Telegram &amp; WhatsApp</h3>
               </div>
-              {onGenerateLinkCode && selectedProfileId && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={async () => {
-                    setLinkError(null);
-                    setBusy(true);
-                    try {
-                      const res = await onGenerateLinkCode(selectedProfileId);
-                      if (res.error) setLinkError(res.error);
-                      else if (res.command) setLinkCommand(res.command);
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  className="inline-flex min-h-[34px] items-center gap-1 rounded-xl bg-sky-700 px-3 text-xs font-bold text-white shadow-xs hover:bg-sky-800 disabled:opacity-50"
-                >
-                  <Link2 className="h-3.5 w-3.5" /> Link Telegram
-                </button>
-              )}
+              <div className="flex items-center gap-1.5">
+                {onRefresh && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await onRefresh();
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    title="Refresh linked channels & bot log"
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-sky-200 bg-white px-2.5 text-xs font-bold text-sky-900 hover:bg-sky-50 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                  </button>
+                )}
+                {onGenerateLinkCode && selectedProfileId && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setLinkError(null);
+                      setBusy(true);
+                      try {
+                        const res = await onGenerateLinkCode(selectedProfileId);
+                        if (res.error) setLinkError(res.error);
+                        else if (res.command) setLinkCommand(res.command);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-xl bg-sky-700 px-3 text-xs font-bold text-white shadow-xs hover:bg-sky-800 disabled:opacity-50"
+                  >
+                    <Link2 className="h-3.5 w-3.5" /> Link Telegram
+                  </button>
+                )}
+              </div>
             </div>
 
             <p className="mt-1 text-xs text-slate-600">
@@ -628,9 +651,13 @@ export function ChannelsTab({
                 <button
                   type="button"
                   onClick={async () => {
-                    await navigator.clipboard?.writeText(linkCommand);
-                    setLinkCopied(true);
-                    setTimeout(() => setLinkCopied(false), 2000);
+                    try {
+                      await navigator.clipboard?.writeText(linkCommand);
+                      setLinkCopied(true);
+                      setTimeout(() => setLinkCopied(false), 2000);
+                    } catch {
+                      // Clipboard blocked on non-HTTPS context
+                    }
                   }}
                   className="inline-flex items-center gap-1 rounded-lg bg-sky-700 px-2 py-1 text-[11px] font-bold text-white"
                 >
