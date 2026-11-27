@@ -5,6 +5,15 @@ export const metadata: Metadata = {
   title: "CareRakho — Your Personal Healthcare Companion",
   description: "Multilingual, voice-first healthcare companion — अपनों का ख्याल, हर कदम पर।",
   manifest: "/manifest.json",
+  icons: {
+    icon: [
+      { url: "/icon.svg", type: "image/svg+xml" },
+      { url: "/favicon.ico", sizes: "16x16 32x32", type: "image/x-icon" },
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+    ],
+    shortcut: "/favicon.ico",
+    apple: "/apple-touch-icon.png",
+  },
 };
 
 export const viewport: Viewport = {
