@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { KeyRound, ShieldCheck } from "lucide-react";
+import { Bot, KeyRound, MessageSquare, PhoneCall, ShieldCheck, Sparkles } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,7 +18,10 @@ interface AuthModalProps {
   open: boolean;
   defaultLanguage: AppLanguage;
   onClose: () => void;
-  onAuthenticated: (token: string, user: { id: string; slug: string; display_name: string }) => Promise<void>;
+  onAuthenticated: (
+    token: string,
+    user: { id: string; slug: string; display_name: string }
+  ) => Promise<void>;
 }
 
 export function AuthModal({
@@ -26,7 +30,7 @@ export function AuthModal({
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
-  const [mode, setMode] = useState<"register" | "login" | "forgot">("register");
+  const [mode, setMode] = useState<"pin" | "register" | "login" | "forgot">("pin");
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -34,15 +38,23 @@ export function AuthModal({
   const [conditions, setConditions] = useState("");
   const [allergies, setAllergies] = useState("");
   const [emergencyContact, setEmergencyContact] = useState("");
+
+  // WhatsApp / Telegram PIN mode state
+  const [pinChannel, setPinChannel] = useState<"whatsapp" | "telegram">("whatsapp");
+  const [pinHandle, setPinHandle] = useState("+91-9876543210");
+  const [pinCode, setPinCode] = useState("");
+
+  // Forgot password state
   const [resetRequested, setResetRequested] = useState(false);
   const [resetCode, setResetCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [prototypeCode, setPrototypeCode] = useState<string | null>(null);
+
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  function switchMode(next: "register" | "login" | "forgot") {
+  function switchMode(next: "pin" | "register" | "login" | "forgot") {
     setMode(next);
     setError(null);
     setInfoMsg(null);
@@ -52,12 +64,65 @@ export function AuthModal({
     }
   }
 
+  async function handleRequestPin() {
+    const handle = pinHandle.trim();
+    if (!handle) {
+      setError("Please enter your phone number or Telegram ID.");
+      return;
+    }
+    setError(null);
+    setInfoMsg(null);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/v1/auth/channel-pin/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: pinChannel, sender_handle: handle }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.detail || "Could not generate PIN.");
+        return;
+      }
+      if (data.pin) {
+        setPinCode(data.pin);
+      }
+      setInfoMsg(
+        `Generated 6-digit PIN: 🔑 ${data.pin} (Auto-filled below). In live production, this is sent over ${pinChannel}. Click "Sign In with PIN" to log in!`
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     setInfoMsg(null);
     setSubmitting(true);
     try {
+      if (mode === "pin") {
+        const handle = pinHandle.trim();
+        const pin = pinCode.trim();
+        if (!handle || !pin) {
+          setError("Please enter both your handle and the 6-digit PIN.");
+          return;
+        }
+        const res = await fetch("/api/v1/auth/channel-pin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ channel: pinChannel, sender_handle: handle, pin }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setError(data.detail || "Invalid or expired PIN. Please try again.");
+          return;
+        }
+        await onAuthenticated(data.token, data.user);
+        onClose();
+        return;
+      }
+
       if (mode === "forgot") {
         if (!resetRequested) {
           const res = await fetch("/api/v1/auth/forgot-password", {
@@ -139,59 +204,186 @@ export function AuthModal({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
-      <DialogContent>
+      <DialogContent className="max-w-md sm:max-w-lg">
         <DialogHeader>
-          <div className="flex items-center gap-2 text-teal-800">
-            {mode === "forgot" ? (
-              <KeyRound className="h-6 w-6 shrink-0" />
+          <div className="flex items-center gap-2.5 text-teal-800">
+            {mode === "pin" ? (
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-100 text-teal-800">
+                <MessageSquare className="h-5 w-5" />
+              </div>
+            ) : mode === "forgot" ? (
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-100 text-amber-800">
+                <KeyRound className="h-5 w-5" />
+              </div>
             ) : (
-              <ShieldCheck className="h-6 w-6 shrink-0" />
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-100 text-emerald-800">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
             )}
-            <DialogTitle>
-              {mode === "register"
-                ? "Create Your CareRakho Account"
-                : mode === "login"
-                  ? "Email Sign In"
-                  : "Reset Password"}
-            </DialogTitle>
+            <div>
+              <DialogTitle className="text-xl font-extrabold text-slate-900">
+                {mode === "pin"
+                  ? "WhatsApp / Telegram Fast Login"
+                  : mode === "register"
+                    ? "Create CareRakho Account"
+                    : mode === "login"
+                      ? "Email & Password Sign In"
+                      : "Reset Password"}
+              </DialogTitle>
+              <DialogDescription className="text-xs text-slate-500">
+                {mode === "pin"
+                  ? "Instant passwordless login for elders & caregivers using a 6-digit code."
+                  : "Open-source zero-key authentication with salted PBKDF2-SHA256."}
+              </DialogDescription>
+            </div>
           </div>
-          <DialogDescription>
-            Salted PBKDF2-SHA256 password hashing with open-source signed sessions (zero external lock-in).
-          </DialogDescription>
         </DialogHeader>
 
-        <div className="mt-4 inline-flex flex-wrap rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs font-bold sm:text-sm">
+        {/* Auth Tabs */}
+        <div className="mt-3 grid grid-cols-4 rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs font-bold">
           <button
             type="button"
-            onClick={() => switchMode("register")}
-            className={`rounded-lg px-3 py-1.5 ${
-              mode === "register" ? "bg-white text-teal-800 shadow-sm" : "text-slate-600"
+            onClick={() => switchMode("pin")}
+            className={`rounded-lg py-1.5 transition ${
+              mode === "pin"
+                ? "bg-white text-teal-800 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            Create Account
+            Chat PIN ⚡
           </button>
           <button
             type="button"
             onClick={() => switchMode("login")}
-            className={`rounded-lg px-3 py-1.5 ${
-              mode === "login" ? "bg-white text-teal-800 shadow-sm" : "text-slate-600"
+            className={`rounded-lg py-1.5 transition ${
+              mode === "login"
+                ? "bg-white text-teal-800 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
             }`}
           >
             Sign In
           </button>
           <button
             type="button"
-            onClick={() => switchMode("forgot")}
-            className={`rounded-lg px-3 py-1.5 ${
-              mode === "forgot" ? "bg-white text-teal-800 shadow-sm" : "text-slate-600"
+            onClick={() => switchMode("register")}
+            className={`rounded-lg py-1.5 transition ${
+              mode === "register"
+                ? "bg-white text-teal-800 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            Forgot Password
+            Sign Up
+          </button>
+          <button
+            type="button"
+            onClick={() => switchMode("forgot")}
+            className={`rounded-lg py-1.5 transition ${
+              mode === "forgot"
+                ? "bg-white text-teal-800 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Reset
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
-          {mode === "register" && (
+        {/* WhatsApp / Telegram Fast PIN Login Tab */}
+        {mode === "pin" && (
+          <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
+            <div className="rounded-2xl border border-teal-200/80 bg-gradient-to-r from-teal-50 to-emerald-50/50 p-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-teal-950">Select Channel</span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPinChannel("whatsapp")}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${
+                      pinChannel === "whatsapp"
+                        ? "bg-emerald-700 text-white shadow-xs"
+                        : "bg-white text-slate-700 border border-slate-200"
+                    }`}
+                  >
+                    WhatsApp 🟢
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPinChannel("telegram")}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${
+                      pinChannel === "telegram"
+                        ? "bg-sky-600 text-white shadow-xs"
+                        : "bg-white text-slate-700 border border-slate-200"
+                    }`}
+                  >
+                    Telegram 🔵
+                  </button>
+                </div>
+              </div>
+
+              <label className="mt-3 block">
+                <span className="text-xs font-semibold text-slate-700">
+                  {pinChannel === "whatsapp"
+                    ? "Phone Number (e.g. +91 98765 43210)"
+                    : "Telegram Chat ID / Handle (e.g. tg:12345678)"}
+                </span>
+                <div className="mt-1 flex gap-2">
+                  <Input
+                    type="text"
+                    required
+                    value={pinHandle}
+                    onChange={(e) => setPinHandle(e.target.value)}
+                    placeholder={
+                      pinChannel === "whatsapp" ? "+91-9876543210" : "tg:12345678"
+                    }
+                    className="flex-1 text-sm bg-white"
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={submitting}
+                    onClick={handleRequestPin}
+                    className="shrink-0 text-xs font-bold"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" /> Get PIN
+                  </Button>
+                </div>
+              </label>
+
+              <label className="mt-3 block">
+                <span className="text-xs font-semibold text-slate-700">
+                  6-Digit Portal PIN (received on {pinChannel})
+                </span>
+                <Input
+                  type="text"
+                  maxLength={6}
+                  required
+                  value={pinCode}
+                  onChange={(e) => setPinCode(e.target.value)}
+                  placeholder="e.g. 482910"
+                  className="mt-1 tracking-widest text-center text-lg font-mono font-bold bg-white"
+                />
+              </label>
+            </div>
+
+            <p className="text-xs text-slate-500">
+              💡 <strong>Elderly-Friendly:</strong> No password or email needed. If you are a new
+              user, clicking &quot;Get PIN&quot; automatically creates your patient profile!
+            </p>
+
+            <Button
+              type="submit"
+              size="lg"
+              disabled={submitting || !pinCode.trim()}
+              className="w-full bg-gradient-to-r from-teal-700 to-emerald-700 text-base font-bold shadow-md hover:from-teal-800 hover:to-emerald-800"
+            >
+              {submitting ? "Signing In..." : "Sign In with PIN →"}
+            </Button>
+          </form>
+        )}
+
+        {/* Create Account Tab */}
+        {mode === "register" && (
+          <form onSubmit={handleSubmit} className="mt-4 space-y-3">
             <div className="grid gap-3 sm:grid-cols-3">
               <label className="block sm:col-span-2">
                 <span className="text-xs font-semibold text-slate-700">Full Name *</span>
@@ -217,22 +409,19 @@ export function AuthModal({
                 />
               </label>
             </div>
-          )}
 
-          <div className={mode === "forgot" ? "space-y-3" : "grid gap-3 sm:grid-cols-2"}>
-            <label className="block">
-              <span className="text-xs font-semibold text-slate-700">Email Address *</span>
-              <Input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                className="mt-1"
-              />
-            </label>
-
-            {mode !== "forgot" && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="text-xs font-semibold text-slate-700">Email Address *</span>
+                <Input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="mt-1"
+                />
+              </label>
               <label className="block">
                 <span className="text-xs font-semibold text-slate-700">Password (min 6 chars) *</span>
                 <Input
@@ -245,115 +434,161 @@ export function AuthModal({
                   className="mt-1"
                 />
               </label>
-            )}
-          </div>
+            </div>
 
-          {mode === "forgot" && resetRequested && (
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="block">
-                <span className="text-xs font-semibold text-slate-700">6-Digit Reset Code *</span>
+                <span className="text-xs font-semibold text-slate-700">Existing Conditions</span>
                 <Input
                   type="text"
-                  required
-                  value={resetCode}
-                  onChange={(e) => setResetCode(e.target.value)}
-                  placeholder="e.g. 482910"
-                  className="mt-1"
+                  value={conditions}
+                  onChange={(e) => setConditions(e.target.value)}
+                  placeholder="e.g. Hypertension, Diabetes"
+                  className="mt-1 text-xs"
                 />
               </label>
               <label className="block">
-                <span className="text-xs font-semibold text-slate-700">New Password *</span>
-                <Input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Min 6 characters"
-                  className="mt-1"
-                />
-              </label>
-            </div>
-          )}
-
-          {mode === "register" && (
-            <>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block">
-                  <span className="text-xs font-semibold text-slate-700">
-                    Health Conditions (comma-separated)
-                  </span>
-                  <Input
-                    type="text"
-                    value={conditions}
-                    onChange={(e) => setConditions(e.target.value)}
-                    placeholder="e.g. Diabetes, Hypertension"
-                    className="mt-1"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-xs font-semibold text-slate-700">
-                    Allergies (comma-separated)
-                  </span>
-                  <Input
-                    type="text"
-                    value={allergies}
-                    onChange={(e) => setAllergies(e.target.value)}
-                    placeholder="e.g. Penicillin, Sulfa"
-                    className="mt-1"
-                  />
-                </label>
-              </div>
-              <label className="block">
-                <span className="text-xs font-semibold text-slate-700">Emergency Contact</span>
+                <span className="text-xs font-semibold text-slate-700">Known Allergies</span>
                 <Input
                   type="text"
-                  value={emergencyContact}
-                  onChange={(e) => setEmergencyContact(e.target.value)}
-                  placeholder="e.g. +91-98XXXXXX10 or 112"
-                  className="mt-1"
+                  value={allergies}
+                  onChange={(e) => setAllergies(e.target.value)}
+                  placeholder="e.g. Penicillin, Sulfa"
+                  className="mt-1 text-xs"
                 />
               </label>
-            </>
-          )}
-
-          {infoMsg && (
-            <div className="rounded-xl border border-teal-200 bg-teal-50 p-3 text-xs font-medium text-teal-950">
-              <p>{infoMsg}</p>
-              {prototypeCode && (
-                <p className="mt-1 font-bold">
-                  Prototype Reset Code: <span className="font-mono text-sm">{prototypeCode}</span>
-                </p>
-              )}
             </div>
-          )}
 
-          {error && <p className="text-sm font-semibold text-rose-700">{error}</p>}
+            <label className="block">
+              <span className="text-xs font-semibold text-slate-700">Family Emergency Contact</span>
+              <Input
+                type="text"
+                value={emergencyContact}
+                onChange={(e) => setEmergencyContact(e.target.value)}
+                placeholder="+91-9876543210 (or 112)"
+                className="mt-1 text-xs"
+              />
+            </label>
 
-          <div className="flex flex-col gap-2">
-            <Button type="submit" size="lg" disabled={submitting} className="w-full">
-              {submitting
-                ? "Please wait..."
-                : mode === "register"
-                  ? "Create Account & Continue"
-                  : mode === "login"
-                    ? "Sign In with Email"
-                    : resetRequested
-                      ? "Verify Code & Reset Password"
-                      : "Generate Reset Code"}
+            <Button
+              type="submit"
+              size="lg"
+              disabled={submitting}
+              className="mt-2 w-full bg-teal-700 font-bold hover:bg-teal-800"
+            >
+              {submitting ? "Creating Account..." : "Create Account & CareProfile"}
             </Button>
+          </form>
+        )}
 
-            {mode === "login" && (
-              <button
-                type="button"
-                onClick={() => switchMode("forgot")}
-                className="text-center text-xs font-semibold text-teal-700 hover:underline"
-              >
-                Forgot password? Reset with email code
-              </button>
+        {/* Email & Password Sign In Tab */}
+        {mode === "login" && (
+          <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
+            <label className="block">
+              <span className="text-xs font-semibold text-slate-700">Email Address *</span>
+              <Input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="mt-1"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs font-semibold text-slate-700">Password *</span>
+              <Input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Your password"
+                className="mt-1"
+              />
+            </label>
+
+            <Button
+              type="submit"
+              size="lg"
+              disabled={submitting}
+              className="w-full bg-teal-700 font-bold hover:bg-teal-800"
+            >
+              {submitting ? "Signing In..." : "Sign In with Email"}
+            </Button>
+          </form>
+        )}
+
+        {/* Reset Password Tab */}
+        {mode === "forgot" && (
+          <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+            <label className="block">
+              <span className="text-xs font-semibold text-slate-700">Account Email *</span>
+              <Input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="mt-1"
+              />
+            </label>
+
+            {resetRequested && (
+              <>
+                <label className="block">
+                  <span className="text-xs font-semibold text-slate-700">6-Digit Reset Code *</span>
+                  <Input
+                    type="text"
+                    required
+                    maxLength={6}
+                    value={resetCode}
+                    onChange={(e) => setResetCode(e.target.value)}
+                    placeholder="e.g. 123456"
+                    className="mt-1 tracking-widest text-center font-mono font-bold"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-xs font-semibold text-slate-700">New Password *</span>
+                  <Input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Min 6 characters"
+                    className="mt-1"
+                  />
+                </label>
+              </>
             )}
+
+            <Button
+              type="submit"
+              size="lg"
+              disabled={submitting}
+              className="w-full bg-amber-700 font-bold hover:bg-amber-800"
+            >
+              {submitting
+                ? "Working..."
+                : resetRequested
+                  ? "Update Password"
+                  : "Request 6-Digit Reset Code"}
+            </Button>
+          </form>
+        )}
+
+        {/* Feedback / Errors / Notices */}
+        {infoMsg && (
+          <div className="mt-3 rounded-xl border border-teal-200 bg-teal-50 p-3 text-xs font-semibold text-teal-950">
+            {infoMsg}
           </div>
-        </form>
+        )}
+        {error && (
+          <div className="mt-3 rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs font-semibold text-rose-900">
+            {error}
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );

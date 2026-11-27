@@ -1,7 +1,9 @@
 """Omnichannel WhatsApp, Telegram, Automated Voice Call, and MCP Tool Bridge routes."""
 
 import hashlib
-from datetime import date
+import re
+import secrets
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,13 +27,17 @@ from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.db.models import (
+    CareCircle,
     CareProfile,
     ChannelEvent,
+    ChannelLoginCode,
     Document,
     DoseEvent,
     MedicationRegimen,
     SafetyAlert,
+    User,
 )
+from app.modules.auth.router import _hash_password
 from app.modules.carecircle.permissions import assert_profile_access
 from app.modules.carerx.adapters import extract_prescription_content
 from app.modules.carerx.router import _create_pending_rx_from_drafts
@@ -213,7 +219,102 @@ async def _ingest_channel_rx_photo(
     }
 
 
-async def _resolve_default_profile(db: AsyncSession, care_profile_id: str | None) -> tuple[CareProfile, str]:
+async def _resolve_channel_user_and_profile(
+    db: AsyncSession,
+    channel: str,
+    sender_handle: str,
+    care_profile_id: str | None = None,
+) -> tuple[CareProfile, str, bool]:
+    """Resolve an existing patient profile for this sender, or auto-onboard a new patient profile!"""
+    clean_handle = sender_handle.strip()
+    clean_channel = (
+        channel.strip().lower() if channel in {"whatsapp", "telegram"} else "whatsapp"
+    )
+
+    if care_profile_id:
+        prof = await db.get(CareProfile, care_profile_id)
+        if prof is not None:
+            return prof, prof.owner_user_id, False
+
+    clean_slug_suffix = re.sub(r"[^a-z0-9]", "", clean_handle.lower())[:24]
+    user = await db.scalar(
+        select(User).where(
+            (User.phone_masked == clean_handle)
+            | (User.slug == f"{clean_channel}-{clean_slug_suffix}")
+        )
+    )
+    if user is not None:
+        prof = await db.scalar(
+            select(CareProfile)
+            .where(CareProfile.owner_user_id == user.id)
+            .order_by(CareProfile.created_at)
+        )
+        if prof is not None:
+            return prof, user.id, False
+
+    # Fallback to existing first profile only if sender handle is generic
+    if clean_handle in {"+91-98XXXXXX10", "patient", "whatsapp-user"}:
+        first_prof = await db.scalar(select(CareProfile).order_by(CareProfile.created_at))
+        if first_prof is not None:
+            return first_prof, first_prof.owner_user_id, False
+
+    # Auto-onboard new user directly from WhatsApp or Telegram
+    slug = f"{clean_channel}-{clean_slug_suffix or secrets.token_hex(4)}"
+    new_user = User(
+        slug=slug,
+        display_name=f"Patient ({clean_handle})",
+        preferred_language="hinglish",
+        phone_masked=clean_handle,
+    )
+    db.add(new_user)
+    await db.flush()
+
+    circle = CareCircle(name=f"{new_user.display_name}'s CareCircle")
+    db.add(circle)
+    await db.flush()
+
+    new_prof = CareProfile(
+        slug=f"{slug}-self",
+        owner_user_id=new_user.id,
+        display_name=new_user.display_name,
+        age=65,
+        relationship_label="Self",
+        conditions_json=["General Health / Blood Pressure"],
+        emergency_contact="112",
+    )
+    db.add(new_prof)
+    await db.flush()
+    return new_prof, new_user.id, True
+
+
+def _maybe_generate_channel_pin(
+    db: AsyncSession,
+    user_id: str,
+    channel: str,
+    sender_handle: str,
+    text: str,
+) -> str | None:
+    lower = text.strip().lower()
+    trigger_words = ["login", "pin", "portal", "code", "website", "passcode", "otp"]
+    if any(w in lower for w in trigger_words):
+        raw_pin = f"{secrets.randbelow(900000) + 100000}"
+        salt = secrets.token_hex(16)
+        code_entry = ChannelLoginCode(
+            user_id=user_id,
+            channel=channel,
+            sender_handle=sender_handle,
+            code_hash=_hash_password(raw_pin, salt),
+            salt=salt,
+            expires_at=datetime.now(UTC) + timedelta(minutes=15),
+        )
+        db.add(code_entry)
+        return raw_pin
+    return None
+
+
+async def _resolve_default_profile(
+    db: AsyncSession, care_profile_id: str | None
+) -> tuple[CareProfile, str]:
     if care_profile_id:
         prof = await db.get(CareProfile, care_profile_id)
         if prof is not None:
@@ -222,6 +323,7 @@ async def _resolve_default_profile(db: AsyncSession, care_profile_id: str | None
     if prof is None:
         raise HTTPException(status_code=404, detail="No CareProfile found.")
     return prof, prof.owner_user_id
+
 
 
 @router.get("/profiles/{care_profile_id}/channels")
@@ -278,10 +380,18 @@ async def simulate_channel_message(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Process a WhatsApp or Telegram text, voice note, or prescription photo and sync to website."""
-    await assert_profile_access(
-        db, actor_user_id, care_profile_id, required_permission="can_view_adherence"
-    )
     clean_channel = channel if channel in {"whatsapp", "telegram"} else "whatsapp"
+    clean_handle = sender_handle.strip() or "+91-98XXXXXX10"
+
+    # Support auto-onboarding simulation: if handle is custom, resolve or create profile
+    target_prof_id = care_profile_id if care_profile_id and care_profile_id != "auto" else None
+    if target_prof_id:
+        await assert_profile_access(
+            db, actor_user_id, target_prof_id, required_permission="can_view_adherence"
+        )
+    profile, owner_id, is_new = await _resolve_channel_user_and_profile(
+        db, clean_channel, clean_handle, target_prof_id
+    )
 
     if message_type == "rx_photo":
         if file is None:
@@ -289,24 +399,65 @@ async def simulate_channel_message(
         file_bytes = await file.read()
         if not file_bytes:
             raise HTTPException(status_code=400, detail="Uploaded prescription file is empty.")
-        return await _ingest_channel_rx_photo(
+        res = await _ingest_channel_rx_photo(
             db=db,
             settings=settings,
-            care_profile_id=care_profile_id,
-            actor_user_id=actor_user_id,
+            care_profile_id=profile.id,
+            actor_user_id=owner_id,
             file_bytes=file_bytes,
             filename=file.filename or "rx_photo.jpg",
             content_type=file.content_type or "image/jpeg",
             channel=clean_channel,
-            sender_handle=sender_handle,
+            sender_handle=clean_handle,
         )
+        return {"is_new_user": is_new, "care_profile_id": profile.id, **res}
 
-    audio_bytes = await file.read() if (message_type == "voice_note" and file is not None and not text.strip()) else None
+    generated_pin = _maybe_generate_channel_pin(db, owner_id, clean_channel, clean_handle, text)
+    if generated_pin:
+        pin_hi = (
+            f"Aapka CareRakho Web Login PIN: 🔑 {generated_pin} (15 min valid).\n"
+            "CareRakho website par 'WhatsApp / Telegram PIN Login' mein ye code daalkar bina password ke dashboard open karein!"
+        )
+        pin_en = (
+            f"Your CareRakho Web Login PIN is: 🔑 {generated_pin} (valid 15 mins).\n"
+            "Open the CareRakho website, click 'WhatsApp / Telegram PIN Login', and enter this PIN to access your dashboard without a password!"
+        )
+        event = ChannelEvent(
+            care_profile_id=profile.id,
+            channel=clean_channel,
+            direction="inbound",
+            message_type="text",
+            sender_handle=clean_handle,
+            inbound_text=text,
+            intent="request_portal_pin",
+            response_text=f"{pin_hi} | {pin_en}",
+            escalation_level=0,
+            status="delivered",
+        )
+        db.add(event)
+        await db.commit()
+        return {
+            "event_id": event.id,
+            "channel": clean_channel,
+            "message_type": message_type,
+            "is_new_user": is_new,
+            "generated_pin": generated_pin,
+            "reply_hi": pin_hi,
+            "reply_en": pin_en,
+            "intent": "request_portal_pin",
+            "care_profile_id": profile.id,
+        }
+
+    audio_bytes = (
+        await file.read()
+        if (message_type == "voice_note" and file is not None and not text.strip())
+        else None
+    )
     voice_res = await execute_voice_turn(
         db=db,
         settings=settings,
-        care_profile_id=care_profile_id,
-        actor_user_id=actor_user_id,
+        care_profile_id=profile.id,
+        actor_user_id=owner_id,
         transcript=text,
         audio_bytes=audio_bytes,
         audio_filename=(file.filename if file else None) or "voice_note.ogg",
@@ -316,12 +467,21 @@ async def simulate_channel_message(
     reply_en = str(voice_res.get("reply_en") or "")
     intent = str(voice_res.get("intent") or "unknown")
 
+    if is_new:
+        welcome_prefix = (
+            f"Namaste! 🙏 Swagatam CareRakho mein. Aapka account ({clean_handle}) automatically create ho gaya hai. "
+            "Aap yahan bina kisi app ke apni parchi ki photo bhej sakte hain, ya bol kar puch sakte hain 'aaj kaunsi dawai leni hai?'. "
+            "Website par login ke liye 'LOGIN' likhein.\n\n"
+        )
+        reply_hi = f"{welcome_prefix}{reply_hi}"
+        reply_en = f"Welcome to CareRakho! Your account ({clean_handle}) has been created automatically. You can send Rx photos or ask any medicine questions here anytime. Type 'LOGIN' to get a web dashboard PIN.\n\n{reply_en}"
+
     event = ChannelEvent(
-        care_profile_id=care_profile_id,
+        care_profile_id=profile.id,
         channel=clean_channel,
         direction="inbound",
         message_type=message_type,
-        sender_handle=sender_handle,
+        sender_handle=clean_handle,
         inbound_text=str(voice_res.get("transcript") or text or "[Voice Note]"),
         intent=intent,
         response_text=f"{reply_hi} | {reply_en}",
@@ -335,7 +495,12 @@ async def simulate_channel_message(
         "event_id": event.id,
         "channel": clean_channel,
         "message_type": message_type,
-        **voice_res,
+        "is_new_user": is_new,
+        "generated_pin": None,
+        "reply_hi": reply_hi,
+        "reply_en": reply_en,
+        "intent": intent,
+        "care_profile_id": profile.id,
     }
 
 
@@ -495,8 +660,10 @@ async def telegram_webhook(
     if chat_id is None:
         return {"ok": True, "ignored": True}
 
-    profile, owner_id = await _resolve_default_profile(db, care_profile_id)
     sender = f"tg:{chat_id}"
+    profile, owner_id, is_new = await _resolve_channel_user_and_profile(
+        db, "telegram", sender, care_profile_id
+    )
 
     if msg.get("photo"):
         largest = msg["photo"][-1]
@@ -517,6 +684,32 @@ async def telegram_webhook(
             await _send_telegram_reply(chat_id, f"{res['reply_hi']}\n\n{res['reply_en']}", settings)
             return {"ok": True, **res}
 
+    text = str(msg.get("text") or msg.get("caption") or "").strip()
+    generated_pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, text)
+    if generated_pin:
+        reply_msg = (
+            f"Aapka CareRakho Web Login PIN: 🔑 {generated_pin} (valid for 15 mins).\n\n"
+            "CareRakho website (care-rakho.vercel.app) par 'WhatsApp / Telegram PIN Login' chuniye "
+            "aur ye code daalkar bina password ke turant login karein!"
+        )
+        db.add(
+            ChannelEvent(
+                care_profile_id=profile.id,
+                channel="telegram",
+                direction="inbound",
+                message_type="text",
+                sender_handle=sender,
+                inbound_text=text,
+                intent="request_portal_pin",
+                response_text=reply_msg,
+                escalation_level=0,
+                status="delivered",
+            )
+        )
+        await db.commit()
+        await _send_telegram_reply(chat_id, reply_msg, settings)
+        return {"ok": True, "reply": reply_msg, "generated_pin": generated_pin}
+
     audio_bytes: bytes | None = None
     audio_name = "voice.ogg"
     if msg.get("voice"):
@@ -524,7 +717,6 @@ async def telegram_webhook(
         if downloaded:
             audio_bytes, audio_name = downloaded
 
-    text = str(msg.get("text") or msg.get("caption") or "").strip()
     voice_res = await execute_voice_turn(
         db=db,
         settings=settings,
@@ -535,6 +727,12 @@ async def telegram_webhook(
         audio_filename=audio_name,
     )
     reply_msg = f"{voice_res.get('reply_hi', '')}\n\n{voice_res.get('reply_en', '')}".strip()
+    if is_new:
+        reply_msg = (
+            f"Namaste! 🙏 Swagatam CareRakho mein. Aapka Telegram account link ho gaya hai.\n\n"
+            f"{reply_msg}"
+        )
+
     db.add(
         ChannelEvent(
             care_profile_id=profile.id,
@@ -576,16 +774,44 @@ async def whatsapp_inbound_webhook(
 ) -> dict[str, object]:
     """Receive Meta WhatsApp Cloud API messages and deliver CareRakho answers back."""
     payload = await request.json()
-    profile, owner_id = await _resolve_default_profile(db, care_profile_id)
     entries = payload.get("entry") or []
     for entry in entries:
         for change in entry.get("changes") or []:
             value = change.get("value") or {}
             for msg in value.get("messages") or []:
                 from_num = str(msg.get("from") or "whatsapp-user")
+                profile, owner_id, is_new = await _resolve_channel_user_and_profile(
+                    db, "whatsapp", from_num, care_profile_id
+                )
                 text = str((msg.get("text") or {}).get("body") or "").strip()
                 if not text:
                     text = "Aaj kaunsi dawai leni hai?"
+
+                generated_pin = _maybe_generate_channel_pin(db, owner_id, "whatsapp", from_num, text)
+                if generated_pin:
+                    reply_msg = (
+                        f"Aapka CareRakho Web Login PIN: 🔑 {generated_pin} (valid for 15 mins).\n\n"
+                        "CareRakho website (care-rakho.vercel.app) par 'WhatsApp / Telegram PIN Login' chuniye "
+                        "aur ye code daalkar bina password ke turant dashboard open karein!"
+                    )
+                    db.add(
+                        ChannelEvent(
+                            care_profile_id=profile.id,
+                            channel="whatsapp",
+                            direction="inbound",
+                            message_type="text",
+                            sender_handle=from_num,
+                            inbound_text=text,
+                            intent="request_portal_pin",
+                            response_text=reply_msg,
+                            escalation_level=0,
+                            status="delivered",
+                        )
+                    )
+                    await db.commit()
+                    await _send_whatsapp_reply(from_num, reply_msg, settings)
+                    continue
+
                 voice_res = await execute_voice_turn(
                     db=db,
                     settings=settings,
@@ -594,6 +820,12 @@ async def whatsapp_inbound_webhook(
                     transcript=text,
                 )
                 reply_msg = f"{voice_res.get('reply_hi', '')}\n\n{voice_res.get('reply_en', '')}".strip()
+                if is_new:
+                    reply_msg = (
+                        f"Namaste! 🙏 Swagatam CareRakho mein. Aapka WhatsApp account link ho gaya hai.\n\n"
+                        f"{reply_msg}"
+                    )
+
                 db.add(
                     ChannelEvent(
                         care_profile_id=profile.id,

@@ -350,3 +350,22 @@ class ChannelEvent(Base):
     escalation_level: Mapped[int] = mapped_column(Integer, default=0)  # 0=normal, 1=reminder, 2=voice_call
     status: Mapped[str] = mapped_column(String(32), default="delivered")  # delivered | awaiting_reply | confirmed | escalated_call
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ChannelLoginCode(Base):
+    """Time-limited 6-digit PIN requested over WhatsApp or Telegram for instant passwordless web login."""
+
+    __tablename__ = "channel_login_codes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    channel: Mapped[str] = mapped_column(String(32), default="whatsapp")  # whatsapp | telegram
+    sender_handle: Mapped[str] = mapped_column(String(120), index=True)
+    code_hash: Mapped[str] = mapped_column(String(128))
+    salt: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+

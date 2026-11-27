@@ -492,3 +492,56 @@ async def test_omnichannel_whatsapp_telegram_call_escalation_and_mcp(
     )
     assert timeline.status_code == 200
     assert any(ev["category"].startswith("channel_") for ev in timeline.json()["events"])
+
+
+@pytest.mark.asyncio
+async def test_channel_pin_request_and_login_and_auto_onboard(
+    api_client: AsyncClient,
+) -> None:
+    # 1. New user requests login PIN over WhatsApp -> auto-onboards account + profile
+    req_res = await api_client.post(
+        "/api/v1/auth/channel-pin/request",
+        json={"channel": "whatsapp", "sender_handle": "+91-9988776655"},
+    )
+    assert req_res.status_code == 200
+    req_data = req_res.json()
+    assert req_data["is_new_user"] is True
+    pin = req_data["pin"]
+    assert len(pin) == 6
+
+    # 2. Login with that PIN -> authenticated session token returned
+    login_res = await api_client.post(
+        "/api/v1/auth/channel-pin/login",
+        json={"channel": "whatsapp", "sender_handle": "+91-9988776655", "pin": pin},
+    )
+    assert login_res.status_code == 200
+    login_data = login_res.json()
+    assert "token" in login_data
+    assert login_data["user"]["phone_masked"] == "+91-9988776655"
+    assert login_data["care_profile_id"] != ""
+
+    # Invalid PIN is rejected
+    bad_pin = await api_client.post(
+        "/api/v1/auth/channel-pin/login",
+        json={"channel": "whatsapp", "sender_handle": "+91-9988776655", "pin": "000000"},
+    )
+    assert bad_pin.status_code == 401
+
+    # 3. Simulate WhatsApp text asking for "login code" -> returns generated PIN in reply
+    sim_login = await api_client.post(
+        "/api/v1/channels/simulate",
+        data={
+            "care_profile_id": login_data["care_profile_id"],
+            "actor_user_id": login_data["user"]["id"],
+            "channel": "whatsapp",
+            "message_type": "text",
+            "text": "Mujhe website login PIN chahiye",
+            "sender_handle": "+91-9988776655",
+        },
+    )
+    assert sim_login.status_code == 200
+    sim_data = sim_login.json()
+    assert sim_data["generated_pin"] is not None
+    assert len(sim_data["generated_pin"]) == 6
+    assert "Web Login PIN" in sim_data["reply_hi"]
+

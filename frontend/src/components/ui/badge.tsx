@@ -12,6 +12,7 @@ const badgeVariants = cva(
         warning: "bg-amber-100 text-amber-900",
         destructive: "bg-rose-100 text-rose-800",
         secondary: "bg-slate-100 text-slate-700",
+        outline: "border border-slate-300 text-slate-700 bg-transparent",
       },
     },
     defaultVariants: {

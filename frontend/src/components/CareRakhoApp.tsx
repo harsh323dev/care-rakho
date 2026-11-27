@@ -469,37 +469,37 @@ export function CareRakhoApp() {
   return (
     <div className="min-h-screen overflow-x-hidden bg-slate-50 pb-24 sm:pb-16">
       {/* Top Bar */}
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-5xl flex-col gap-3 px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-4 sm:py-4">
+      <header className="glass-header sticky top-0 z-40 shadow-xs">
+        <div className="mx-auto flex max-w-5xl flex-col gap-3 px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-4 sm:py-3.5">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-teal-700 text-white sm:h-11 sm:w-11">
-              <HeartPulse className="h-5 w-5 sm:h-6 sm:w-6" />
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-tr from-teal-700 to-emerald-500 text-white shadow-md shadow-teal-700/25 sm:h-12 sm:w-12">
+              <HeartPulse className="h-6 w-6" />
             </div>
             <div className="min-w-0">
-              <h1 className="truncate text-lg font-extrabold tracking-tight text-slate-900 sm:text-xl">
-                CareRakho{" "}
-                <span className="text-xs font-medium text-teal-700 sm:text-sm">
-                  अपनों का ख्याल, हर कदम पर
+              <div className="flex items-center gap-2">
+                <h1 className="truncate text-lg font-black tracking-tight text-slate-900 sm:text-xl">
+                  CareRakho
+                </h1>
+                <span className="rounded-full bg-teal-100/80 px-2 py-0.5 text-[11px] font-extrabold text-teal-800">
+                  Dual-Mode AI
                 </span>
-              </h1>
-              <p className="truncate text-xs text-slate-500">
-                {systemStatus
-                  ? `AI: ${systemStatus.ai.stt_label}`
-                  : "Connecting to CareRakho..."}
+              </div>
+              <p className="truncate text-xs font-semibold text-teal-700">
+                अपनों का ख्याल, हर कदम पर • {systemStatus?.ai.stt_label || "Active"}
               </p>
             </div>
           </div>
 
           <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
             {/* Language Switcher */}
-            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs font-bold">
+            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs font-bold shadow-2xs">
               {(["hinglish", "hi", "en"] as const).map((lang) => (
                 <button
                   key={lang}
                   type="button"
                   onClick={() => setLanguage(lang)}
-                  className={`rounded-lg px-2.5 py-1.5 uppercase ${
-                    language === lang ? "bg-white text-teal-800 shadow-sm" : "text-slate-600"
+                  className={`rounded-lg px-2.5 py-1.5 uppercase transition ${
+                    language === lang ? "bg-white text-teal-800 shadow-sm" : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
                   {lang === "hi" ? "हिंदी" : lang}
@@ -514,7 +514,7 @@ export function CareRakhoApp() {
                   aria-label="Active User Persona"
                   value={actorSlugOrId}
                   onChange={(e) => handleActorSwitch(e.target.value)}
-                  className="min-h-[40px] max-w-[165px] flex-1 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 sm:max-w-none sm:px-3 sm:text-sm"
+                  className="min-h-[40px] max-w-[165px] flex-1 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 shadow-2xs sm:max-w-none sm:px-3 sm:text-sm"
                 >
                   {familyOverview?.users.map((u) => (
                     <option key={u.id} value={u.slug}>
@@ -524,10 +524,9 @@ export function CareRakhoApp() {
                 </select>
                 <Button
                   type="button"
-                  variant="secondary"
                   size="sm"
                   onClick={() => setAuthModalOpen(true)}
-                  className="min-h-[40px] shrink-0 sm:px-3.5 sm:text-sm"
+                  className="min-h-[40px] shrink-0 bg-teal-700 text-xs font-bold text-white shadow-xs hover:bg-teal-800 sm:px-3.5 sm:text-sm"
                 >
                   <LogIn className="h-4 w-4" /> Sign In / Up
                 </Button>
@@ -539,7 +538,7 @@ export function CareRakhoApp() {
                   variant="outline"
                   size="sm"
                   onClick={() => setProfileMenuOpen(true)}
-                  className="min-h-[40px] max-w-[160px] bg-teal-50 text-teal-900 hover:bg-teal-100"
+                  className="min-h-[40px] max-w-[160px] bg-teal-50 text-teal-900 hover:bg-teal-100 border-teal-200 font-bold"
                 >
                   <Users className="h-4 w-4 shrink-0" />
                   <span className="truncate">
@@ -551,7 +550,7 @@ export function CareRakhoApp() {
                   variant="destructive"
                   size="sm"
                   onClick={handleSignOutToDemo}
-                  className="min-h-[40px] shrink-0"
+                  className="min-h-[40px] shrink-0 font-bold"
                 >
                   <LogOut className="h-4 w-4" /> Log Out
                 </Button>
@@ -565,9 +564,9 @@ export function CareRakhoApp() {
           <button
             type="button"
             onClick={() => setActiveTab("voice")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
               activeTab === "voice"
-                ? "bg-teal-700 text-white"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
@@ -576,9 +575,9 @@ export function CareRakhoApp() {
           <button
             type="button"
             onClick={() => setActiveTab("meds")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
               activeTab === "meds"
-                ? "bg-teal-700 text-white"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
@@ -587,20 +586,20 @@ export function CareRakhoApp() {
           <button
             type="button"
             onClick={() => setActiveTab("channels")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
               activeTab === "channels"
-                ? "bg-teal-700 text-white"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
-            <Bot className="h-4 w-4" /> Bot & Calls
+            <Bot className="h-4 w-4" /> WhatsApp, Telegram & Calls
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("family")}
-            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition ${
+            className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
               activeTab === "family"
-                ? "bg-teal-700 text-white"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
@@ -611,15 +610,85 @@ export function CareRakhoApp() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-5xl px-3 pt-4 sm:px-4 sm:pt-6">
+        {/* Hero Vitality & Patient Adherence Banner */}
+        <section className="mb-5 overflow-hidden rounded-[32px] border border-teal-200/80 bg-gradient-to-br from-teal-800 via-teal-700 to-emerald-800 p-5 text-white shadow-xl shadow-teal-900/10">
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-3.5">
+              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-white/15 text-2xl font-black text-white backdrop-blur-md ring-2 ring-white/30">
+                {activeMember?.display_name ? activeMember.display_name.charAt(0).toUpperCase() : "P"}
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-xl font-extrabold tracking-tight text-white sm:text-2xl">
+                    {activeMember?.display_name || "Patient"}
+                  </h2>
+                  <span className="rounded-full bg-emerald-400/25 px-2.5 py-0.5 text-xs font-bold text-emerald-100 backdrop-blur-xs ring-1 ring-emerald-300/40">
+                    {activeMember?.relationship_label || "Self"} • Age {activeMember?.age || 65}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-teal-100 sm:text-sm">
+                  {todayData?.doses.filter((d) => d.status === "confirmed_intake").length ?? 0} of{" "}
+                  {todayData?.doses.length ?? 0} doses confirmed today • CareSafe Protected
+                </p>
+              </div>
+            </div>
+
+            {/* Quick Channel & Emergency Shortcut */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab("channels")}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white/20 px-3.5 text-xs font-bold text-white backdrop-blur-md transition hover:bg-white/30"
+              >
+                <Bot className="h-4 w-4" /> Open WhatsApp Bot
+              </button>
+              <a
+                href="tel:112"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-rose-500 px-3.5 text-xs font-bold text-white transition hover:bg-rose-600 shadow-xs"
+              >
+                <PhoneCall className="h-4 w-4" /> 112 SOS
+              </a>
+            </div>
+          </div>
+
+          {/* 4-Card Vitality Metric Strip */}
+          <div className="mt-4 grid grid-cols-2 gap-2.5 pt-3 border-t border-white/15 sm:grid-cols-4">
+            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Adherence Streak</span>
+              <p className="text-sm font-extrabold text-white flex items-center gap-1">
+                🔥 5 Days On Track
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Today&apos;s Doses</span>
+              <p className="text-sm font-extrabold text-white">
+                {todayData?.doses.length ?? 0} Scheduled
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">CareSafe Shield</span>
+              <p className="text-sm font-extrabold text-emerald-200 flex items-center gap-1">
+                🛡️ 100% Active
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white/10 p-2.5 backdrop-blur-xs">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-200">Chat Channels</span>
+              <p className="text-sm font-extrabold text-sky-200 flex items-center gap-1">
+                💬 WA &amp; TG Armed
+              </p>
+            </div>
+          </div>
+        </section>
+
         {/* Active Safety Disclaimer */}
-        <p className="mb-4 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
+        <p className="mb-4 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600 shadow-2xs">
           <strong>Safety Note:</strong> CareRakho organizes verified prescriptions and flags safety
           risks using synthetic demo data. It never diagnoses or changes treatment—always confirm
           medical decisions with your doctor or pharmacist.
         </p>
 
         {accessError && (
-          <div className="mb-4 rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm font-semibold text-rose-900">
+          <div className="mb-4 rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm font-semibold text-rose-900 shadow-xs">
             {accessError}
           </div>
         )}
@@ -657,6 +726,7 @@ export function CareRakhoApp() {
             systemStatus={systemStatus}
             onSimulateMessage={handleSimulateChannelMessage}
             onDispatchReminder={handleDispatchChannelReminder}
+            onOpenAuthModal={() => setAuthModalOpen(true)}
           />
         )}
 
@@ -676,49 +746,57 @@ export function CareRakhoApp() {
         )}
       </main>
 
-      {/* Mobile-First Sticky Bottom Navigation */}
+      {/* Mobile-First Floating Glass Navigation */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t border-slate-200 bg-white/95 px-1.5 py-1.5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] backdrop-blur sm:hidden"
+        className="glass-panel fixed bottom-3 inset-x-3 z-40 mx-auto grid max-w-md grid-cols-4 rounded-3xl p-1.5 shadow-2xl backdrop-blur-xl sm:hidden"
       >
         <button
           type="button"
           onClick={() => setActiveTab("voice")}
-          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
-            activeTab === "voice" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+            activeTab === "voice"
+              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+              : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <Mic className="h-5 w-5" />
+          <Mic className="h-4.5 w-4.5" />
           <span>Daily</span>
         </button>
         <button
           type="button"
           onClick={() => setActiveTab("meds")}
-          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
-            activeTab === "meds" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+            activeTab === "meds"
+              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+              : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <Pill className="h-5 w-5" />
+          <Pill className="h-4.5 w-4.5" />
           <span>Rx Upload</span>
         </button>
         <button
           type="button"
           onClick={() => setActiveTab("channels")}
-          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
-            activeTab === "channels" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+            activeTab === "channels"
+              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+              : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <Bot className="h-5 w-5" />
+          <Bot className="h-4.5 w-4.5" />
           <span>Bot & Call</span>
         </button>
         <button
           type="button"
           onClick={() => setActiveTab("family")}
-          className={`flex min-h-[50px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-bold ${
-            activeTab === "family" ? "bg-teal-50 text-teal-800" : "text-slate-600"
+          className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+            activeTab === "family"
+              ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+              : "text-slate-600 hover:text-slate-900"
           }`}
         >
-          <Users className="h-5 w-5" />
+          <Users className="h-4.5 w-4.5" />
           <span>CareCircle</span>
         </button>
       </nav>

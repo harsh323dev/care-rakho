@@ -21,6 +21,7 @@ from app.core.database import get_db
 from app.db.models import (
     CareCircle,
     CareProfile,
+    ChannelLoginCode,
     PasswordResetToken,
     PatientAllergy,
     User,
@@ -64,6 +65,22 @@ class ResetPasswordRequest(BaseModel):
     email: str
     reset_code: str
     new_password: str
+
+
+class ChannelPinRequest(BaseModel):
+    """Request a 6-digit login PIN via WhatsApp or Telegram for instant passwordless login."""
+
+    channel: str = "whatsapp"  # whatsapp | telegram
+    sender_handle: str  # Phone number (e.g. +91-9876543210) or Telegram chat ID
+
+
+class ChannelPinLoginRequest(BaseModel):
+    """Verify 6-digit PIN requested over WhatsApp or Telegram and return signed session token."""
+
+    channel: str = "whatsapp"
+    sender_handle: str
+    pin: str
+
 
 
 def _hash_password(password: str, salt: str) -> str:
@@ -332,3 +349,165 @@ async def get_current_user(
             "preferred_language": user.preferred_language,
         }
     }
+
+
+@router.post("/channel-pin/request")
+async def request_channel_pin(
+    payload: ChannelPinRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Generate a 6-digit portal login PIN for a WhatsApp phone or Telegram handle, auto-onboarding if new."""
+    clean_handle = payload.sender_handle.strip()
+    clean_channel = (
+        payload.channel.strip().lower() if payload.channel in {"whatsapp", "telegram"} else "whatsapp"
+    )
+    if not clean_handle:
+        raise HTTPException(
+            status_code=400, detail="Sender handle (phone number or chat ID) is required."
+        )
+
+    clean_slug_suffix = re.sub(r"[^a-z0-9]", "", clean_handle.lower())[:24]
+    user = await db.scalar(
+        select(User).where(
+            (User.phone_masked == clean_handle)
+            | (User.slug == f"{clean_channel}-{clean_slug_suffix}")
+        )
+    )
+    is_new = False
+    if user is None:
+        is_new = True
+        slug = f"{clean_channel}-{clean_slug_suffix}"
+        user = User(
+            slug=slug,
+            display_name=f"Patient ({clean_handle})",
+            preferred_language="hinglish",
+            phone_masked=clean_handle,
+        )
+        db.add(user)
+        await db.flush()
+
+        circle = CareCircle(name=f"{user.display_name}'s CareCircle")
+        db.add(circle)
+        await db.flush()
+
+        profile = CareProfile(
+            slug=f"{slug}-self",
+            owner_user_id=user.id,
+            display_name=user.display_name,
+            age=65,
+            relationship_label="Self",
+            conditions_json=["General Health / Blood Pressure"],
+            emergency_contact="112",
+        )
+        db.add(profile)
+        await db.flush()
+
+    raw_pin = f"{secrets.randbelow(900000) + 100000}"
+    salt = secrets.token_hex(16)
+    code_entry = ChannelLoginCode(
+        user_id=user.id,
+        channel=clean_channel,
+        sender_handle=clean_handle,
+        code_hash=_hash_password(raw_pin, salt),
+        salt=salt,
+        expires_at=datetime.now(UTC) + timedelta(minutes=15),
+    )
+    db.add(code_entry)
+    await db.commit()
+
+    msg = (
+        f"Aapka CareRakho Web Login PIN hai: 🔑 {raw_pin} (valid for 15 mins).\n\n"
+        "Website par 'WhatsApp / Telegram PIN Login' chuniye aur ye code daalkar bina password ke turant login karein."
+    )
+    return {
+        "status": "ok",
+        "channel": clean_channel,
+        "sender_handle": clean_handle,
+        "is_new_user": is_new,
+        "message": msg,
+        "pin": raw_pin,
+    }
+
+
+@router.post("/channel-pin/login")
+async def login_with_channel_pin(
+    payload: ChannelPinLoginRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Verify 6-digit PIN requested via WhatsApp/Telegram and return authenticated session."""
+    clean_handle = payload.sender_handle.strip()
+    clean_channel = (
+        payload.channel.strip().lower() if payload.channel in {"whatsapp", "telegram"} else "whatsapp"
+    )
+    clean_pin = payload.pin.strip()
+
+    if not clean_handle or not clean_pin:
+        raise HTTPException(
+            status_code=400, detail="Sender handle and 6-digit PIN are required."
+        )
+
+    codes = list(
+        (
+            await db.scalars(
+                select(ChannelLoginCode)
+                .where(
+                    ChannelLoginCode.sender_handle == clean_handle,
+                    ChannelLoginCode.channel == clean_channel,
+                    ChannelLoginCode.used_at.is_(None),
+                )
+                .order_by(ChannelLoginCode.created_at.desc())
+            )
+        ).all()
+    )
+
+    now = datetime.now(UTC)
+    matched_entry: ChannelLoginCode | None = None
+    for c in codes:
+        exp = c.expires_at if c.expires_at.tzinfo else c.expires_at.replace(tzinfo=UTC)
+        if exp < now:
+            continue
+        if hmac.compare_digest(_hash_password(clean_pin, c.salt), c.code_hash):
+            matched_entry = c
+            break
+
+    if matched_entry is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired 6-digit PIN.")
+
+    matched_entry.used_at = now
+    user = await db.get(User, matched_entry.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User account not found.")
+
+    profile = await db.scalar(
+        select(CareProfile)
+        .where(CareProfile.owner_user_id == user.id)
+        .order_by(CareProfile.created_at)
+    )
+    profile_id = profile.id if profile else ""
+
+    await record_audit_log(
+        db,
+        actor_user_id=user.id,
+        care_profile_id=profile_id,
+        action="channel_pin_login",
+        resource_type="user",
+        resource_id=user.id,
+        details={"channel": clean_channel, "sender_handle": clean_handle},
+    )
+    await db.commit()
+
+    token = _sign_token(user.id, user.slug, settings.app_secret_key)
+    return {
+        "token": token,
+        "user": {
+            "id": user.id,
+            "slug": user.slug,
+            "display_name": user.display_name,
+            "preferred_language": user.preferred_language,
+            "phone_masked": user.phone_masked,
+        },
+        "care_profile_id": profile_id,
+    }
+
