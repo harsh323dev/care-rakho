@@ -1191,7 +1191,7 @@ async def test_handwriting_ocr_shorthand_training_export_and_lexicon_learning(
         )
         assert up1.status_code == 200
         up1_data = up1.json()
-        assert up1_data["extraction_source"] == "groq_llama4_maverick_vision"
+        assert str(up1_data["extraction_source"]).startswith("groq_vision:")
         assert up1_data["regimen_count"] == 2
         rx1_id = up1_data["prescription_id"]
 
@@ -1352,6 +1352,165 @@ async def test_family_moments_media_reactions_and_reunion_nudge(api_client: Asyn
     )
     assert nudge.status_code == 200
     assert "Sundays 07:00 PM" in nudge.json()["share_text"]
+
+
+@pytest.mark.asyncio
+async def test_bot_first_4stage_escalation_callbacks_and_bot_moment_capture(
+    api_client: AsyncClient,
+) -> None:
+    # 1. Parent + Caretaker sign up & connect via CareCircle + Telegram handles
+    p_reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Dadaji Bot",
+            "email": "dadaji.bot@example.com",
+            "password": "Password123!",
+            "emergency_contact": "+91-9810099887",
+        },
+    )
+    c_reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={"display_name": "Beta Caretaker", "email": "beta.caretaker@example.com", "password": "Password123!"},
+    )
+    assert p_reg.status_code == 201 and c_reg.status_code == 201
+    p_uid, p_pid = p_reg.json()["user"]["id"], p_reg.json()["care_profile_id"]
+    c_uid, c_pid = c_reg.json()["user"]["id"], c_reg.json()["care_profile_id"]
+
+    await api_client.post(
+        "/api/v1/family/caregivers/invite",
+        json={
+            "actor_user_id": p_uid,
+            "care_profile_id": p_pid,
+            "caregiver_identifier": "beta.caretaker@example.com",
+            "relationship_label": "Son",
+        },
+    )
+    await api_client.post(
+        "/api/v1/channels/links/manual",
+        json={"actor_user_id": p_uid, "care_profile_id": p_pid, "channel": "telegram", "sender_handle": "111222333"},
+    )
+    await api_client.post(
+        "/api/v1/channels/links/manual",
+        json={"actor_user_id": c_uid, "care_profile_id": c_pid, "channel": "telegram", "sender_handle": "444555666"},
+    )
+
+    # 2. Schedule an 08:00 AM medicine
+    man = await api_client.post(
+        f"/api/v1/profiles/{p_pid}/prescriptions/manual",
+        json={
+            "actor_user_id": p_uid,
+            "doctor_name": "Dr. Nair",
+            "regimens": [
+                {
+                    "brand_name": "Dolo 650",
+                    "strength": "650 mg",
+                    "course_type": "fixed_duration",
+                    "schedule_slots": ["morning"],
+                    "timing_instruction": "After food",
+                    "duration_days": 5,
+                    "reminder_time": "08:00",
+                }
+            ],
+        },
+    )
+    rx_id = man.json()["prescription_id"]
+    regs = (await api_client.get(f"/api/v1/profiles/{p_pid}/prescriptions", params={"actor_user_id": p_uid})).json()["prescriptions"][0]["regimens"]
+    await api_client.post(
+        f"/api/v1/prescriptions/{rx_id}/verify",
+        json={
+            "actor_user_id": p_uid,
+            "regimens": [
+                {
+                    "regimen_id": regs[0]["id"],
+                    "brand_name": "Dolo 650",
+                    "strength": "650 mg",
+                    "course_type": "fixed_duration",
+                    "schedule_slots": ["morning"],
+                    "timing_instruction": "After food",
+                    "duration_days": 5,
+                    "reminder_time": "08:00",
+                    "include": True,
+                    "confirmed_accurate": True,
+                }
+            ],
+        },
+    )
+
+    # 3. Walk 4 concrete escalation stages: -15m -> 0m platform -> +30m auto-call -> +60m caretaker call
+    r1 = await api_client.post(
+        "/api/v1/channels/reminders/run-due",
+        json={"care_profile_id": p_pid, "simulated_hour": 7, "simulated_minute": 45},
+    )
+    assert r1.status_code == 200 and r1.json()["actions"][0]["stage"] == "pre_15m"
+
+    r2 = await api_client.post(
+        "/api/v1/channels/reminders/run-due",
+        json={"care_profile_id": p_pid, "simulated_hour": 8, "simulated_minute": 5},
+    )
+    assert r2.status_code == 200 and r2.json()["actions"][0]["stage"] == "platform_due"
+
+    r3 = await api_client.post(
+        "/api/v1/channels/reminders/run-due",
+        json={"care_profile_id": p_pid, "simulated_hour": 8, "simulated_minute": 35},
+    )
+    assert r3.status_code == 200 and r3.json()["actions"][0]["stage"] == "auto_call_30m"
+
+    r4 = await api_client.post(
+        "/api/v1/channels/reminders/run-due",
+        json={"care_profile_id": p_pid, "simulated_hour": 9, "simulated_minute": 5},
+    )
+    assert r4.status_code == 200 and r4.json()["actions"][0]["stage"] == "caretaker_call_60m"
+
+    today_before = (await api_client.get(f"/api/v1/profiles/{p_pid}/today", params={"actor_user_id": p_uid})).json()
+    assert any(a["alert_type"] == "missed_dose" and "Caretaker Call Needed" in a["title"] for a in today_before["alerts"])
+
+    # 4. Caretaker presses inline Telegram button after calling parent -> confirms dose & clears escalation alert
+    cb = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "callback_query": {
+                "id": "cb_test_1",
+                "from": {"id": 444555666, "first_name": "Beta"},
+                "message": {"chat": {"id": 444555666}},
+                "data": f"cg_confirm:{p_pid}",
+            }
+        },
+    )
+    assert cb.status_code == 200 and cb.json()["ok"] is True
+
+    today_after = (await api_client.get(f"/api/v1/profiles/{p_pid}/today", params={"actor_user_id": p_uid})).json()
+    assert today_after["doses"][0]["status"] == "confirmed_intake"
+    assert not any("Caretaker Call Needed" in a["title"] for a in today_after["alerts"])
+
+    # 5. Elderly user taps 'Aaj Ki Baat / Story' & sends mood + story on Telegram -> saved directly on CareCircle!
+    mood_cb = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "callback_query": {
+                "id": "cb_test_2",
+                "from": {"id": 111222333, "first_name": "Dadaji"},
+                "message": {"chat": {"id": 111222333}},
+                "data": "mood:happy",
+            }
+        },
+    )
+    assert mood_cb.status_code == 200
+
+    story_msg = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={
+            "message": {
+                "chat": {"id": 111222333},
+                "from": {"id": 111222333, "first_name": "Dadaji"},
+                "text": "Aaj sham ko park mein ghoom kar bahut khush hoon, bachon ki yaad aayi!",
+            }
+        },
+    )
+    assert story_msg.status_code == 200 and story_msg.json()["status"] == "moment_saved"
+
+    moments = (await api_client.get(f"/api/v1/family/profiles/{p_pid}/moments", params={"actor_user_id": c_uid})).json()
+    assert len(moments["moments"]) >= 2
+    assert any("park mein ghoom" in m["story_text"] for m in moments["moments"])
 
 
 

@@ -1,5 +1,6 @@
 """CareRakho FastAPI application entrypoint with auto-init and synthetic demo seeding."""
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -21,13 +22,15 @@ from app.modules.carecircle.router import router as carecircle_router
 from app.modules.carememory.router import router as carememory_router
 from app.modules.carerecovery.router import router as carerecovery_router
 from app.modules.carerx.router import router as carerx_router
+from app.modules.channels.escalation import evaluate_due_escalations
+from app.modules.channels.router import _place_twilio_voice_call
 from app.modules.channels.router import router as channels_router
 from app.modules.voice.router import router as voice_router
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Ensure DB tables and synthetic demo data exist before serving requests."""
+    """Ensure DB tables, config, and 60s due-reminder escalation scheduler run cleanly."""
     settings = get_settings()
     settings.upload_path()
     await init_db()
@@ -37,7 +40,35 @@ async def lifespan(_: FastAPI):
         else:
             await purge_demo_data(session)
         await load_persisted_telegram_config(session)
-    yield
+
+    stop_event = asyncio.Event()
+
+    async def _escalation_worker() -> None:
+        while not stop_event.is_set():
+            try:
+                async with AsyncSessionLocal() as session:
+                    await evaluate_due_escalations(
+                        session,
+                        settings,
+                        twiml_callback=_place_twilio_voice_call,
+                    )
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+            except TimeoutError:
+                continue
+
+    worker_task = asyncio.create_task(_escalation_worker())
+    try:
+        yield
+    finally:
+        stop_event.set()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
 
 
 def create_app() -> FastAPI:

@@ -22,8 +22,9 @@ from app.modules.caresafe.rules import normalize_medicine
 logger = logging.getLogger(__name__)
 
 GROQ_VISION_MODELS: tuple[str, ...] = (
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "qwen/qwen3.8-27b",
     "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
 )
 
 GEMINI_VISION_MODELS: tuple[str, ...] = (
@@ -151,9 +152,11 @@ def _render_pdf_first_page_png(file_bytes: bytes) -> bytes | None:
 
 
 def _parse_json_payload(raw_text: str) -> dict[str, object]:
-    """Parse strict JSON or extract first JSON object block from model text."""
-    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-    return dict(json.loads(match.group(0) if match else raw_text))
+    """Strip reasoning tags/markdown fences and parse JSON object cleanly."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    return dict(json.loads(match.group(0) if match else cleaned))
 
 
 def parse_indian_schedule_shorthand(text: str) -> tuple[list[str], str, str, int | None]:
@@ -476,46 +479,96 @@ async def _post_json_completion(
         return dict(resp.json())
 
 
+async def _discover_groq_vision_models(api_key: str) -> list[str]:
+    """Fetch active Groq models that support vision/multimodal inputs as dynamic fallback."""
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                "https://api.groq.com/openai/v1/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            if not resp.is_success:
+                return []
+            ids = [str(m.get("id") or "") for m in (resp.json().get("data") or []) if isinstance(m, dict)]
+            candidates = [
+                mid
+                for mid in ids
+                if any(tok in mid.lower() for tok in ("vision", "qwen3.8", "qwen2.5-vl", "qwen-vl", "llama-4", "pixtral"))
+            ]
+            return candidates
+    except Exception:
+        return []
+
+
 async def _extract_with_groq_vision(
     image_bytes: bytes,
     image_mime: str,
     api_key: str,
     learned_lexicon: dict[str, str] | None = None,
 ) -> PrescriptionExtractionResult:
-    """Extract prescription JSON using Groq Llama 4 multimodal vision (Maverick -> Scout cascade)."""
+    """Extract prescription JSON using Groq multimodal vision with dynamic model + format fallback."""
     encoded = base64.b64encode(image_bytes).decode("ascii")
+    tried: set[str] = set()
+    models_to_try: list[str] = list(GROQ_VISION_MODELS)
+    discovered_loaded = False
     last_exc: Exception | None = None
-    for model_id in GROQ_VISION_MODELS:
-        try:
-            data = await _post_json_completion(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json_body={
-                    "model": model_id,
-                    "temperature": 0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": RX_EXTRACTION_PROMPT},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:{image_mime};base64,{encoded}"},
-                                },
-                            ],
-                        }
-                    ],
-                },
-            )
-            raw_text = data["choices"][0]["message"]["content"]
-            tag = "groq_llama4_maverick_vision" if "maverick" in model_id else "groq_llama4_scout_vision"
-            return _build_ai_result(_parse_json_payload(raw_text), tag, learned_lexicon)
-        except Exception as exc:
-            logger.warning("Groq Vision model %s failed: %s", model_id, exc)
-            last_exc = exc
-    assert last_exc is not None
-    raise last_exc
+    last_detail = ""
+
+    idx = 0
+    while idx < len(models_to_try):
+        model_id = models_to_try[idx]
+        idx += 1
+        if model_id in tried:
+            continue
+        tried.add(model_id)
+
+        for use_json_mode in (True, False):
+            payload: dict[str, object] = {
+                "model": model_id,
+                "temperature": 0,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": RX_EXTRACTION_PROMPT},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{image_mime};base64,{encoded}"},
+                            },
+                        ],
+                    }
+                ],
+            }
+            if use_json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            try:
+                data = await _post_json_completion(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json_body=payload,
+                )
+                raw_text = data["choices"][0]["message"]["content"]
+                tag = f"groq_vision:{model_id}"
+                return _build_ai_result(_parse_json_payload(raw_text), tag, learned_lexicon)
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                last_detail = f"{model_id} -> {exc.response.status_code}: {exc.response.text[:140]}"
+                logger.warning("Groq Vision HTTP error (%s)", last_detail)
+                if exc.response.status_code == 400 and use_json_mode:
+                    continue
+                if not discovered_loaded:
+                    discovered_loaded = True
+                    for extra in await _discover_groq_vision_models(api_key):
+                        if extra not in tried and extra not in models_to_try:
+                            models_to_try.append(extra)
+                break
+            except Exception as exc:
+                last_exc = exc
+                last_detail = f"{model_id} -> {type(exc).__name__}: {exc}"
+                logger.warning("Groq Vision error (%s)", last_detail)
+                break
+
+    raise RuntimeError(last_detail) from last_exc
 
 
 async def _extract_with_gemini(
@@ -656,7 +709,7 @@ async def extract_prescription_content(
         except Exception as exc:
             last_error = exc
 
-    err_name = type(last_error).__name__ if last_error else "UnsupportedFormat"
+    err_name = str(last_error)[:180] if last_error else "UnsupportedFormat"
     return PrescriptionExtractionResult(
         doctor_name="Manual Review Needed",
         clinic_name="Uploaded Document Saved",

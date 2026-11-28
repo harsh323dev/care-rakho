@@ -31,6 +31,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.telegram_client import (
     CARERAKHO_REPLY_KEYBOARD,
+    answer_telegram_callback,
     ensure_telegram_bot_metadata,
     get_effective_telegram_token,
     get_effective_telegram_username,
@@ -40,13 +41,16 @@ from app.core.telegram_client import (
     send_telegram_message,
 )
 from app.db.models import (
+    AppSetting,
     CareCircle,
+    CareCircleMembership,
     CareProfile,
     ChannelEvent,
     ChannelLink,
     ChannelLoginCode,
     Document,
     DoseEvent,
+    FamilyMoment,
     MedicationRegimen,
     SafetyAlert,
     User,
@@ -55,6 +59,12 @@ from app.modules.auth.router import _hash_password
 from app.modules.carecircle.permissions import assert_profile_access
 from app.modules.carerx.adapters import extract_prescription_content
 from app.modules.carerx.router import _create_pending_rx_from_drafts
+from app.modules.channels.escalation import (
+    IST,
+    dose_inline_keyboard,
+    evaluate_due_escalations,
+    execute_escalation_stage,
+)
 from app.modules.voice.router import execute_voice_turn
 
 router = APIRouter(prefix="/api/v1", tags=["channels"])
@@ -68,6 +78,15 @@ class ReminderDispatchRequest(BaseModel):
     care_profile_id: str
     channel: str = "whatsapp"  # whatsapp | telegram
     simulate_unanswered: bool = False
+    stage: str | None = None  # pre_15m | platform_due | auto_call_30m | caretaker_call_60m
+
+
+class RunDueEscalationsRequest(BaseModel):
+    """Trigger time-based evaluation of -15m / due / +30m call / +60m caretaker reminders."""
+
+    care_profile_id: str | None = None
+    simulated_hour: int | None = None
+    simulated_minute: int | None = None
 
 
 class McpCallRequest(BaseModel):
@@ -809,6 +828,46 @@ async def simulate_channel_message(
             "care_profile_id": profile.id,
         }
 
+    if text.strip() and _looks_like_family_story(text) and "dawai" not in text.lower() and "login" not in text.lower():
+        mood_val = _categorize_mood(text, fallback="happy")
+        await _capture_channel_family_moment(
+            db=db,
+            settings=settings,
+            profile=profile,
+            actor_user_id=owner_id,
+            author_name=profile.display_name,
+            channel=clean_channel,
+            story_text=text.strip(),
+            mood=mood_val,
+        )
+        reply_hi = f"💛 Bahut accha! Aapki baat/kahani ('{mood_val.replace('_', ' ')}') CareCircle website par save ho gayi hai. Parivar ab ise dekh aur reply kar sakta hai!"
+        reply_en = f"💛 Saved your story/moment ('{mood_val.replace('_', ' ')}') directly to CareCircle Family Moments!"
+        event = ChannelEvent(
+            care_profile_id=profile.id,
+            channel=clean_channel,
+            direction="inbound",
+            message_type=message_type,
+            sender_handle=clean_handle,
+            inbound_text=text.strip(),
+            intent="family_moment_captured",
+            response_text=f"{reply_hi} | {reply_en}",
+            escalation_level=0,
+            status="delivered",
+        )
+        db.add(event)
+        await db.commit()
+        return {
+            "event_id": event.id,
+            "channel": clean_channel,
+            "message_type": message_type,
+            "is_new_user": is_new,
+            "generated_pin": None,
+            "reply_hi": reply_hi,
+            "reply_en": reply_en,
+            "intent": "family_moment_captured",
+            "care_profile_id": profile.id,
+        }
+
     audio_bytes = (
         await file.read()
         if (message_type == "voice_note" and file is not None and not text.strip())
@@ -910,6 +969,40 @@ async def dispatch_reminder_or_escalate(
         if d.regimen_id in reg_map
     )
 
+    if payload.stage in {"pre_15m", "platform_due", "auto_call_30m", "caretaker_call_60m"}:
+        stage_res = await execute_escalation_stage(
+            db,
+            profile=profile,
+            pending_doses=pending_doses,
+            med_summary=med_list,
+            stage=payload.stage,
+            settings=settings,
+            actor_user_id=payload.actor_user_id,
+            preferred_channel=clean_channel,
+            twiml_callback=_place_twilio_voice_call,
+        )
+        await db.commit()
+        return {
+            "status": (
+                "caretaker_escalated"
+                if payload.stage == "caretaker_call_60m"
+                else ("escalated_to_voice_call" if payload.stage == "auto_call_30m" else "reminder_sent")
+            ),
+            "stage": payload.stage,
+            "escalation_level": stage_res.get("escalation_level", 1),
+            "channel": clean_channel,
+            "reminder_text": stage_res.get("message", ""),
+            "voice_call": (
+                {
+                    "live_twilio_placed": stage_res.get("live_twilio_placed", False),
+                    "call_script": stage_res.get("call_script"),
+                }
+                if stage_res.get("call_script")
+                else None
+            ),
+            "caretakers_pinged_telegram": stage_res.get("caretakers_pinged_telegram", 0),
+        }
+
     # Check if an unanswered Stage 1 reminder already exists today
     prior_unanswered = await db.scalar(
         select(ChannelEvent).where(
@@ -921,8 +1014,8 @@ async def dispatch_reminder_or_escalate(
 
     should_escalate_call = payload.simulate_unanswered or prior_unanswered is not None
     reminder_text = (
-        f"Namaste {profile.display_name} ji! Aaj ki dawai ({med_list}) lene ka samay ho gaya hai. "
-        "Kripya 'Haan le li' likhein ya voice note bhejein."
+        f"⏰ 15-Min Pre-Reminder — Namaste {profile.display_name} ji! Aapki dawai ({med_list}) lene ka samay ho raha hai. "
+        "Kripya 'Haan, Dawai Le Li' button dabayein ya voice note bhejein."
     )
 
     reminder_ev = ChannelEvent(
@@ -930,7 +1023,7 @@ async def dispatch_reminder_or_escalate(
         channel=clean_channel,
         direction="outbound",
         message_type="reminder",
-        sender_handle="CareRakho Bot",
+        sender_handle="CareRakho Bot (-15m Pre-Alert)",
         inbound_text="",
         intent="dose_reminder",
         response_text=reminder_text,
@@ -950,10 +1043,16 @@ async def dispatch_reminder_or_escalate(
         if tg_link is not None:
             tg_chat = tg_link.sender_handle.replace("tg:", "").strip()
             if tg_chat.isdigit():
-                prefix = "📞 Urgent Care Call Reminder" if should_escalate_call else "⏰ CareRakho Reminder"
-                await _send_telegram_reply(tg_chat, f"{prefix}:\n{reminder_text}", settings)
+                prefix = "📞 Urgent Care Call Reminder" if should_escalate_call else "⏰ CareRakho 15-Min Reminder"
+                await _send_telegram_reply(
+                    tg_chat,
+                    f"{prefix}:\n{reminder_text}",
+                    settings,
+                    reply_markup=dose_inline_keyboard(settings.frontend_public_url),
+                )
 
     call_event_payload = None
+    caretakers_pinged = 0
     if should_escalate_call:
         if prior_unanswered is not None:
             prior_unanswered.status = "escalated_call"
@@ -977,23 +1076,18 @@ async def dispatch_reminder_or_escalate(
             status="delivered" if live_called else "escalated_call",
         )
         db.add(call_ev)
-        db.add(
-            SafetyAlert(
-                care_profile_id=payload.care_profile_id,
-                alert_type="missed_dose",
-                severity="warning",
-                title=f"Auto-Call Triggered: {profile.display_name} Ignored Reminder",
-                message_en=(
-                    f"{profile.display_name} did not approve the {clean_channel.title()} reminder for {med_list}. "
-                    "CareRakho placed an automated reminder voice call."
-                ),
-                message_hi=(
-                    f"{profile.display_name} ne {clean_channel.title()} par {med_list} ka reminder approve nahi kiya. "
-                    "CareRakho ne automated reminder call trigger ki hai."
-                ),
-                source_citation="CareRakho Omnichannel Escalation Engine",
-            )
+        # Also trigger Stage 4 caretaker alert so connected CareCircle caregivers call to clarify!
+        cg_res = await execute_escalation_stage(
+            db,
+            profile=profile,
+            pending_doses=pending_doses,
+            med_summary=med_list,
+            stage="caretaker_call_60m",
+            settings=settings,
+            actor_user_id=payload.actor_user_id,
+            preferred_channel=clean_channel,
         )
+        caretakers_pinged = int(cg_res.get("caretakers_pinged_telegram") or 0)
         await db.flush()
         call_event_payload = {
             "event_id": call_ev.id,
@@ -1017,7 +1111,33 @@ async def dispatch_reminder_or_escalate(
         "channel": clean_channel,
         "reminder_text": reminder_text,
         "voice_call": call_event_payload,
+        "caretakers_pinged_telegram": caretakers_pinged,
     }
+
+
+@router.post("/channels/reminders/run-due")
+async def run_due_reminder_escalations(
+    payload: RunDueEscalationsRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Evaluate all due dose reminders across -15m -> 0m platform -> +30m call -> +60m caretaker stages."""
+    now_ist = datetime.now(IST)
+    if payload and payload.simulated_hour is not None and payload.simulated_minute is not None:
+        now_ist = now_ist.replace(
+            hour=max(0, min(23, payload.simulated_hour)),
+            minute=max(0, min(59, payload.simulated_minute)),
+            second=0,
+            microsecond=0,
+        )
+    actions = await evaluate_due_escalations(
+        db,
+        settings,
+        care_profile_id=payload.care_profile_id if payload else None,
+        now_ist=now_ist,
+        twiml_callback=_place_twilio_voice_call,
+    )
+    return {"checked_at": now_ist.isoformat(), "actions_count": len(actions), "actions": actions}
 
 
 def _extract_name_update(text: str) -> str | None:
@@ -1045,6 +1165,308 @@ async def telegram_health(
     return await inspect_telegram_health(settings, db=db)
 
 
+def _family_moment_keyboard(frontend_url: str, magic_url: str | None = None) -> dict[str, object]:
+    """Elderly-friendly clickable Telegram inline buttons for sharing daily moods, songs & videos."""
+    family_url = magic_url or f"{frontend_url.rstrip('/')}/?tab=family"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "😊 Khush Hoon (Happy)", "callback_data": "mood:happy"},
+                {"text": "🙏 Shukraguzar", "callback_data": "mood:grateful"},
+            ],
+            [
+                {"text": "💛 Apno Ki Yaad (Missing)", "callback_data": "mood:missing_family"},
+                {"text": "📞 Sunday Reunion Ping", "callback_data": "cmd:reunion"},
+            ],
+            [{"text": "🎬 CareCircle Website Kholein", "url": family_url}],
+        ]
+    }
+
+
+def _categorize_mood(text: str, fallback: str = "happy") -> str:
+    lowered = text.lower()
+    if any(w in lowered for w in ("miss", "yaad", "akela", "lonely", "bachon", "kids")):
+        return "missing_family"
+    if any(w in lowered for w in ("thank", "shukr", "blessed", "grateful", "dhanyawad", "aashirvaad")):
+        return "grateful"
+    if any(w in lowered for w in ("peace", "shant", "calm", "chai", "dhoop", "park")):
+        return "calm"
+    if any(w in lowered for w in ("happy", "khush", "badhiya", "maza", "good", "accha")):
+        return "happy"
+    return fallback
+
+
+def _looks_like_family_story(text: str) -> bool:
+    lowered = text.lower()
+    keywords = (
+        "story",
+        "kahani",
+        "family",
+        "parivar",
+        "kids",
+        "bachon",
+        "bacchon",
+        "song",
+        "gaana",
+        "video",
+        "miss you",
+        "yaad aa",
+        "aaj ka din",
+        "happy day",
+        "khush hoon",
+        "reunion",
+    )
+    return any(k in lowered for k in keywords)
+
+
+async def _capture_channel_family_moment(
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    profile: CareProfile,
+    actor_user_id: str,
+    author_name: str,
+    channel: str,
+    story_text: str,
+    mood: str,
+    media_bytes: bytes | None = None,
+    media_filename: str = "",
+    media_kind: str = "none",
+    song_or_memory_title: str = "",
+) -> FamilyMoment:
+    """Persist story, mood, or audio/video clip sent over Telegram/WhatsApp into CareCircle FamilyMoment."""
+    saved_path = ""
+    saved_name = ""
+    if media_bytes and media_filename:
+        safe_name = Path(media_filename).name
+        target = settings.upload_path() / f"bot_moment_{uuid4().hex[:8]}_{safe_name}"
+        target.write_bytes(media_bytes)
+        saved_path = str(target)[:500]
+        saved_name = safe_name[:255]
+
+    moment = FamilyMoment(
+        care_profile_id=profile.id,
+        author_user_id=actor_user_id,
+        author_name=(author_name or profile.display_name)[:120],
+        prompt_text=f"Shared effortlessly via {channel.title()} Bot",
+        mood=mood if mood in {"happy", "grateful", "missing_family", "calm"} else "happy",
+        story_text=story_text.strip(),
+        song_or_memory_title=(song_or_memory_title or (f"{channel.title()} Clip" if media_kind != "none" else ""))[:160],
+        media_kind=media_kind if saved_path else "none",
+        media_filename=saved_name,
+        media_path=saved_path,
+        reunion_schedule="",
+        reactions_json=[],
+    )
+    db.add(moment)
+    await db.flush()
+    await record_audit_log(
+        db,
+        actor_user_id=actor_user_id,
+        care_profile_id=profile.id,
+        action=f"{channel}_family_moment_captured",
+        resource_type="family_moment",
+        resource_id=moment.id,
+        details={"mood": moment.mood, "media_kind": moment.media_kind},
+    )
+
+    # Notify connected family members on Telegram
+    memberships = list(
+        (
+            await db.scalars(
+                select(CareCircleMembership).where(
+                    CareCircleMembership.care_profile_id == profile.id,
+                    CareCircleMembership.status == "active",
+                )
+            )
+        ).all()
+    )
+    targets = {m.caregiver_user_id for m in memberships} - {actor_user_id}
+    if targets:
+        links = list(
+            (
+                await db.scalars(
+                    select(ChannelLink).where(
+                        ChannelLink.user_id.in_(targets),
+                        ChannelLink.channel == "telegram",
+                    )
+                )
+            ).all()
+        )
+        preview = (moment.story_text[:120] or moment.song_or_memory_title or "Sent a 1-min clip!")
+        for lk in links:
+            cid = lk.sender_handle.replace("tg:", "").strip()
+            if cid.isdigit():
+                await send_telegram_message(
+                    cid,
+                    f"💛 {moment.author_name} ({moment.mood}) shared via {channel.title()}:\n\"{preview}\"\n\nOpen CareCircle to view & reply: {settings.frontend_public_url}/?tab=family",
+                    settings,
+                )
+    return moment
+
+
+async def _handle_telegram_callback(
+    *,
+    cb: dict[str, Any],
+    effective_token: str,
+    care_profile_id: str | None,
+    db: AsyncSession,
+    settings: Settings,
+) -> dict[str, object]:
+    """Handle 1-tap Telegram inline button clicks for elderly users & caretakers."""
+    cb_id = str(cb.get("id") or "")
+    data = str(cb.get("data") or "").strip()
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id") or (cb.get("from") or {}).get("id")
+    cb_from = cb.get("from") or {}
+    sender = f"tg:{chat_id}"
+    tg_username = str(cb_from.get("username") or "").strip().lstrip("@").lower() or None
+    tg_full_name = " ".join(
+        p for p in [str(cb_from.get("first_name") or "").strip(), str(cb_from.get("last_name") or "").strip()] if p
+    ).strip()
+
+    await answer_telegram_callback(cb_id, "Done! CareRakho updated ✓", settings, override_token=effective_token)
+    if chat_id is None:
+        return {"ok": True, "ignored": True}
+
+    profile, owner_id, _ = await _resolve_channel_user_and_profile(
+        db, "telegram", sender, care_profile_id, external_username=tg_username, display_hint=tg_full_name or None
+    )
+    app_url = settings.frontend_public_url.rstrip("/")
+
+    if data in {"dose:confirm", "dose:miss"}:
+        transcript = "Haan, dawai le li" if data == "dose:confirm" else "Skipped dose"
+        res = await execute_voice_turn(
+            db=db, settings=settings, care_profile_id=profile.id, actor_user_id=owner_id, transcript=transcript
+        )
+        reply_msg = f"{res.get('reply_hi', '')}\n\n{res.get('reply_en', '')}".strip()
+        if data == "dose:confirm":
+            reply_msg += "\n\n💛 Aaj apno ke liye ek chhota sandesh ya 1-min gaana/video share karein?"
+        await db.commit()
+        await _send_telegram_reply(
+            chat_id, reply_msg, settings, override_token=effective_token, reply_markup=_family_moment_keyboard(app_url)
+        )
+        return {"ok": True, "callback": data, "reply": reply_msg}
+
+    if data == "cmd:meds":
+        res = await execute_voice_turn(
+            db=db, settings=settings, care_profile_id=profile.id, actor_user_id=owner_id, transcript="Aaj kaunsi dawai leni hai?"
+        )
+        reply_msg = f"{res.get('reply_hi', '')}\n\n{res.get('reply_en', '')}".strip()
+        await _send_telegram_reply(
+            chat_id, reply_msg, settings, override_token=effective_token, reply_markup=dose_inline_keyboard(app_url)
+        )
+        return {"ok": True, "callback": data, "reply": reply_msg}
+
+    if data == "cmd:moment_prompt":
+        row = await db.get(AppSetting, f"bot_moment_mode:{sender}")
+        if row is None:
+            db.add(AppSetting(key=f"bot_moment_mode:{sender}", value="happy", updated_at=datetime.now(UTC)))
+        else:
+            row.value = "happy"
+            row.updated_at = datetime.now(UTC)
+        await db.commit()
+        prompt_msg = (
+            f"💛 Namaste {profile.display_name} ji! Aaj ka din kaisa raha?\n\n"
+            "Neeche apna mood chunein, ya seedha yahan apni aawaz, ek chhota gaana, 1-minute video, ya bacchon ke liye 2-line kahani bhej dein — "
+            "sab apne-aap CareCircle website par save ho jayega!"
+        )
+        await _send_telegram_reply(
+            chat_id, prompt_msg, settings, override_token=effective_token, reply_markup=_family_moment_keyboard(app_url)
+        )
+        return {"ok": True, "callback": data, "reply": prompt_msg}
+
+    if data.startswith("mood:"):
+        mood_val = data.split(":", 1)[1]
+        row = await db.get(AppSetting, f"bot_moment_mode:{sender}")
+        if row is None:
+            db.add(AppSetting(key=f"bot_moment_mode:{sender}", value=mood_val, updated_at=datetime.now(UTC)))
+        else:
+            row.value = mood_val
+            row.updated_at = datetime.now(UTC)
+        await _capture_channel_family_moment(
+            db=db,
+            settings=settings,
+            profile=profile,
+            actor_user_id=owner_id,
+            author_name=profile.display_name,
+            channel="telegram",
+            story_text=f"{profile.display_name} tapped mood check-in: {mood_val.replace('_', ' ').title()}",
+            mood=mood_val,
+        )
+        await db.commit()
+        mood_msg = (
+            f"✅ Aapka '{mood_val.replace('_', ' ')}' check-in CareCircle par save ho gaya!\n\n"
+            "Ab aap chaahein toh turant ek 1-minute video, voice note, gaana, ya chhoti kahani yahan bhej dein — woh bhi isi moment mein jud jayegi."
+        )
+        await _send_telegram_reply(
+            chat_id, mood_msg, settings, override_token=effective_token, reply_markup=_family_moment_keyboard(app_url)
+        )
+        return {"ok": True, "callback": data, "reply": mood_msg}
+
+    if data == "cmd:reunion":
+        pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, "LOGIN")
+        magic_url = f"{app_url}/?channel=telegram&handle={sender}&pin={pin}&tab=family" if pin else f"{app_url}/?tab=family"
+        reunion_msg = (
+            "📞 Sunday Family Reunion Reminder!\n"
+            "Aapke parivar ko pyaara reminder bhejne ya apni Family Story dekhne ke liye neeche button dabayein:"
+        )
+        await db.commit()
+        await _send_telegram_reply(
+            chat_id, reunion_msg, settings, override_token=effective_token, reply_markup=_family_moment_keyboard(app_url, magic_url)
+        )
+        return {"ok": True, "callback": data, "reply": reunion_msg}
+
+    if data.startswith(("cg_confirm:", "cg_miss:")):
+        action_word = "confirm" if data.startswith("cg_confirm:") else "miss"
+        target_pid = data.split(":", 1)[1]
+        today = date.today()
+        pending = list(
+            (
+                await db.scalars(
+                    select(DoseEvent).where(
+                        DoseEvent.care_profile_id == target_pid,
+                        DoseEvent.scheduled_date == today,
+                        DoseEvent.status.in_(["scheduled", "unconfirmed_intake"]),
+                    )
+                )
+            ).all()
+        )
+        for d in pending:
+            d.status = "confirmed_intake" if action_word == "confirm" else "reported_missed"
+            d.confirmation_source = "caretaker_telegram_call_clarified"
+            d.logged_at = datetime.now(UTC)
+        open_alerts = list(
+            (
+                await db.scalars(
+                    select(SafetyAlert).where(
+                        SafetyAlert.care_profile_id == target_pid,
+                        SafetyAlert.is_acknowledged.is_(False),
+                        SafetyAlert.alert_type == "missed_dose",
+                    )
+                )
+            ).all()
+        )
+        for al in open_alerts:
+            al.is_acknowledged = True
+            al.acknowledged_by_user_id = owner_id
+        await record_audit_log(
+            db,
+            actor_user_id=owner_id,
+            care_profile_id=target_pid,
+            action="caretaker_call_clarified",
+            resource_type="care_profile",
+            resource_id=target_pid,
+            details={"doses_updated": len(pending), "resolution": action_word},
+        )
+        await db.commit()
+        cg_done = f"✅ Dhanyawad! Caretaker confirmation save ho gaya ({len(pending)} dose updated & alert resolved)."
+        await _send_telegram_reply(chat_id, cg_done, settings, override_token=effective_token)
+        return {"ok": True, "callback": data, "reply": cg_done}
+
+    return {"ok": True, "ignored": True}
+
+
 @router.post("/channels/telegram/webhook")
 @router.post("/channels/telegram/webhook/{bot_token}")
 async def telegram_webhook(
@@ -1055,12 +1477,34 @@ async def telegram_webhook(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Receive real Telegram Bot updates (text, voice notes, Rx photos) and reply via Bot API."""
+    """Receive real Telegram Bot updates (callbacks, videos, voice, Rx photos, text) and reply cleanly."""
     explicit_token = (bot_token or token or "").strip()
     try:
         update = await request.json()
     except Exception:
         return {"ok": True, "ignored": True}
+
+    effective_token = get_effective_telegram_token(settings, explicit_token)
+    if update.get("callback_query"):
+        try:
+            if explicit_token:
+                await persist_telegram_token(db, explicit_token)
+                effective_token = get_effective_telegram_token(settings, explicit_token)
+            return await _handle_telegram_callback(
+                cb=update["callback_query"],
+                effective_token=effective_token,
+                care_profile_id=care_profile_id,
+                db=db,
+                settings=settings,
+            )
+        except Exception as exc:
+            logger.exception("Telegram callback error: %s", exc)
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            return {"ok": True, "recovered_error": str(exc)}
+
     msg = update.get("message") or update.get("edited_message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     if chat_id is None:
@@ -1260,8 +1704,121 @@ async def _handle_telegram_message(
         text = "LOGIN"
 
     # /meds shortcut command
-    if text.lower().startswith("/meds"):
+    if text.lower().startswith("/meds") or "aaj kaunsi dawai" in text.lower():
         text = "Aaj kaunsi dawai leni hai?"
+
+    # Interactive Family Moment / Story trigger from reply keyboard or command
+    if text.lower().startswith("/story") or "aaj ki baat" in text.lower() or "family story" in text.lower():
+        row = await db.get(AppSetting, f"bot_moment_mode:{sender}")
+        if row is None:
+            db.add(AppSetting(key=f"bot_moment_mode:{sender}", value="happy", updated_at=datetime.now(UTC)))
+        else:
+            row.value = "happy"
+            row.updated_at = datetime.now(UTC)
+        await db.commit()
+        pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, "LOGIN")
+        await db.commit()
+        magic_url = f"{settings.frontend_public_url.rstrip('/')}/?channel=telegram&handle={sender}&pin={pin}&tab=family" if pin else f"{settings.frontend_public_url.rstrip('/')}/?tab=family"
+        story_prompt = (
+            f"💛 Namaste {profile.display_name} ji! Chaliye aaj parivar ke liye ek pyaara moment banayein:\n\n"
+            "• Neeche button dabayein (Khush / Shukraguzar / Yaad)\n"
+            "• Ya seedha yahan 1-minute video, gaana, voice note, ya bacchon ke liye chhoti kahani bhejein!\n\n"
+            "Sab kuch sidha CareCircle website par parivar ke liye save ho jayega."
+        )
+        await _send_telegram_reply(
+            chat_id,
+            story_prompt,
+            settings,
+            override_token=effective_token,
+            reply_markup=_family_moment_keyboard(settings.frontend_public_url, magic_url),
+        )
+        return {"ok": True, "status": "moment_prompt", "reply": story_prompt}
+
+    if "care call" in text.lower():
+        call_reply = (
+            f"📞 Namaste {profile.display_name} ji! CareRakho par aapki helpline aur dawai reminders ready hain.\n"
+            f"Emergency: 112 • Ambulance: 108 • Family SOS: {profile.emergency_contact}"
+        )
+        await _send_telegram_reply(
+            chat_id,
+            call_reply,
+            settings,
+            override_token=effective_token,
+            reply_markup=dose_inline_keyboard(settings.frontend_public_url),
+        )
+        return {"ok": True, "reply": call_reply}
+
+    # Capture Video / Round 1-min Video Note / Audio Song sent on Telegram straight into FamilyMoment!
+    media_obj = msg.get("video_note") or msg.get("video") or msg.get("audio")
+    if media_obj:
+        media_kind = "video" if (msg.get("video_note") or msg.get("video")) else "audio"
+        downloaded = await _download_telegram_file(media_obj["file_id"], settings, override_token=effective_token)
+        media_bytes, media_name = downloaded if downloaded else (b"", "")
+        mood_row = await db.get(AppSetting, f"bot_moment_mode:{sender}")
+        mood_val = _categorize_mood(text, fallback=mood_row.value if mood_row and mood_row.value else "happy")
+        await _capture_channel_family_moment(
+            db=db,
+            settings=settings,
+            profile=profile,
+            actor_user_id=owner_id,
+            author_name=profile.display_name,
+            channel="telegram",
+            story_text=text or f"{profile.display_name} shared a 1-minute {media_kind} moment on Telegram!",
+            mood=mood_val,
+            media_bytes=media_bytes,
+            media_filename=media_name or (f"telegram_{media_kind}.mp4" if media_kind == "video" else "telegram_song.mp3"),
+            media_kind=media_kind,
+            song_or_memory_title=str(media_obj.get("title") or text[:60] or f"Telegram {media_kind.title()} Moment"),
+        )
+        if mood_row is not None:
+            await db.delete(mood_row)
+        await db.commit()
+        pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, "LOGIN")
+        await db.commit()
+        magic_url = f"{settings.frontend_public_url.rstrip('/')}/?channel=telegram&handle={sender}&pin={pin}&tab=family" if pin else f"{settings.frontend_public_url.rstrip('/')}/?tab=family"
+        saved_reply = (
+            f"🎉 Bahut pyaara! Aapka {media_kind} moment ('{mood_val.replace('_', ' ')}') CareCircle website par save ho gaya hai aur family ko update kar diya hai!"
+        )
+        await _send_telegram_reply(
+            chat_id,
+            saved_reply,
+            settings,
+            override_token=effective_token,
+            reply_markup=_family_moment_keyboard(settings.frontend_public_url, magic_url),
+        )
+        return {"ok": True, "status": "moment_saved", "media_kind": media_kind, "reply": saved_reply}
+
+    # Text/Voice story capture when bot_moment_mode is active or message mentions family/story/mood
+    mood_row = await db.get(AppSetting, f"bot_moment_mode:{sender}")
+    if text and not text.startswith("/") and (mood_row is not None or _looks_like_family_story(text)) and "dawai" not in text.lower() and "login" not in text.lower():
+        mood_val = _categorize_mood(text, fallback=mood_row.value if mood_row and mood_row.value else "happy")
+        await _capture_channel_family_moment(
+            db=db,
+            settings=settings,
+            profile=profile,
+            actor_user_id=owner_id,
+            author_name=profile.display_name,
+            channel="telegram",
+            story_text=text,
+            mood=mood_val,
+        )
+        if mood_row is not None:
+            await db.delete(mood_row)
+        await db.commit()
+        pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, "LOGIN")
+        await db.commit()
+        magic_url = f"{settings.frontend_public_url.rstrip('/')}/?channel=telegram&handle={sender}&pin={pin}&tab=family" if pin else f"{settings.frontend_public_url.rstrip('/')}/?tab=family"
+        story_saved = (
+            f"💛 Bahut accha! Aapki baat/kahani ('{mood_val.replace('_', ' ')}') CareCircle website par save ho gayi hai. Family ab ise padh aur reply kar sakti hai!"
+        )
+        await _send_telegram_reply(
+            chat_id,
+            story_saved,
+            settings,
+            override_token=effective_token,
+            reply_markup=_family_moment_keyboard(settings.frontend_public_url, magic_url),
+        )
+        return {"ok": True, "status": "moment_saved", "mood": mood_val, "reply": story_saved}
 
     # /help shortcut command
     if text.lower().startswith("/help"):
@@ -1471,7 +2028,44 @@ async def whatsapp_inbound_webhook(
                 profile, owner_id, is_new = await _resolve_channel_user_and_profile(
                     db, "whatsapp", from_num, care_profile_id
                 )
-                text = str((msg.get("text") or {}).get("body") or "").strip()
+                msg_type = str(msg.get("type") or "text")
+                text = str((msg.get("text") or {}).get("body") or (msg.get(msg_type) or {}).get("caption") or "").strip()
+                if msg_type in {"video", "audio"} or (text and _looks_like_family_story(text) and "dawai" not in text.lower() and "login" not in text.lower()):
+                    m_kind = "video" if msg_type == "video" else ("audio" if msg_type == "audio" else "none")
+                    mood_val = _categorize_mood(text, fallback="happy")
+                    await _capture_channel_family_moment(
+                        db=db,
+                        settings=settings,
+                        profile=profile,
+                        actor_user_id=owner_id,
+                        author_name=profile.display_name,
+                        channel="whatsapp",
+                        story_text=text or f"{profile.display_name} shared a {m_kind} clip via WhatsApp!",
+                        mood=mood_val,
+                        song_or_memory_title=f"WhatsApp {m_kind.title()} Moment" if m_kind != "none" else "",
+                    )
+                    reply_msg = (
+                        f"💛 Dhanyawad {profile.display_name} ji! Aapka Family Moment ('{mood_val.replace('_', ' ')}') "
+                        f"CareCircle website ({settings.frontend_public_url}/?tab=family) par save ho gaya hai!"
+                    )
+                    db.add(
+                        ChannelEvent(
+                            care_profile_id=profile.id,
+                            channel="whatsapp",
+                            direction="inbound",
+                            message_type=msg_type,
+                            sender_handle=from_num,
+                            inbound_text=text or f"[{msg_type}]",
+                            intent="family_moment_captured",
+                            response_text=reply_msg,
+                            escalation_level=0,
+                            status="delivered",
+                        )
+                    )
+                    await db.commit()
+                    await _send_whatsapp_reply(from_num, reply_msg, settings)
+                    continue
+
                 if not text:
                     text = "Aaj kaunsi dawai leni hai?"
 

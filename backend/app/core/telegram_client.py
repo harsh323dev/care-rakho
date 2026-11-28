@@ -16,8 +16,9 @@ _COMMANDS_CONFIGURED: bool = False
 
 CARERAKHO_REPLY_KEYBOARD: dict[str, object] = {
     "keyboard": [
-        [{"text": "💊 Aaj kaunsi dawai?"}, {"text": "🍲 Abhi khana khalu?"}],
-        [{"text": "🔑 LOGIN (Web PIN)"}],
+        [{"text": "✅ Haan, Dawai Le Li"}, {"text": "💊 Aaj Kaunsi Dawai?"}],
+        [{"text": "💛 Aaj Ki Baat / Story"}, {"text": "🍲 Abhi Khana Khalu?"}],
+        [{"text": "📞 Care Call"}, {"text": "🔑 LOGIN (Website)"}],
     ],
     "resize_keyboard": True,
 }
@@ -216,6 +217,26 @@ def normalize_channel_handle_variants(channel: str, raw_handle: str) -> list[str
             seen.add(v)
             unique.append(v)
     return unique
+
+
+async def answer_telegram_callback(
+    callback_query_id: str,
+    text: str,
+    settings: Settings,
+    override_token: str | None = None,
+) -> None:
+    """Acknowledge a Telegram inline button press immediately so spinner stops."""
+    token = get_effective_telegram_token(settings, override_token)
+    if not token or not callback_query_id:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            await client.post(
+                f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+                json={"callback_query_id": callback_query_id, "text": text[:200]},
+            )
+    except Exception:
+        pass
 
 
 async def send_telegram_message(

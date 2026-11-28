@@ -246,6 +246,7 @@ export function CareRakhoApp() {
         const urlPin = params.get("pin");
         const urlChannel = params.get("channel") || "telegram";
         const urlHandle = params.get("handle") || "";
+        const urlTab = params.get("tab") as ActiveTab | null;
 
         if (urlPin) {
           window.history.replaceState({}, "", window.location.pathname);
@@ -266,6 +267,9 @@ export function CareRakhoApp() {
             window.localStorage.setItem("carerakho_last_activity", String(now));
             setMagicLinkBanner(`Signed in automatically via ${urlChannel}!`);
             await loadAll(data.user.slug, data.care_profile_id || undefined, data.token, true);
+            if (urlTab && ["voice", "meds", "family", "channels"].includes(urlTab)) {
+              setActiveTab(urlTab);
+            }
             return;
           } else {
             setMagicLinkBanner("That Telegram login link expired. Send 'LOGIN' in Telegram for a fresh link.");
@@ -725,6 +729,7 @@ export function CareRakhoApp() {
   async function handleDispatchChannelReminder(payload: {
     channel: "telegram";
     simulate_unanswered: boolean;
+    stage?: "pre_15m" | "platform_due" | "auto_call_30m" | "caretaker_call_60m";
   }): Promise<{ status?: string; reminder_text?: string; call_script?: string; error?: string }> {
     if (!activeActorId || !selectedProfileId) return { error: "No active profile." };
     const res = await fetch("/api/v1/channels/reminders/dispatch", {
@@ -735,6 +740,7 @@ export function CareRakhoApp() {
         care_profile_id: selectedProfileId,
         channel: payload.channel,
         simulate_unanswered: payload.simulate_unanswered,
+        stage: payload.stage || undefined,
       }),
     });
     const data = await res.json().catch(() => ({}));
@@ -922,17 +928,31 @@ export function CareRakhoApp() {
       const pending = todayData.doses.filter(
         (d) => d.status === "scheduled" || d.status === "unconfirmed_intake"
       );
+      if (pending.length > 0 && selectedProfileId) {
+        void fetch("/api/v1/channels/reminders/run-due", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ care_profile_id: selectedProfileId }),
+        }).catch(() => {});
+      }
       for (const dose of pending) {
         const dueMinutes = parseDueMinutes(dose.scheduled_time_label, dose.slot_label);
-        if (nowMinutes < dueMinutes) continue;
-        const firedKey = `carerakho_notified_${todayKey}_${dose.id}`;
+        if (nowMinutes < dueMinutes - 15) continue;
+        const isPre = nowMinutes < dueMinutes;
+        const firedKey = `carerakho_notified_${todayKey}_${dose.id}_${isPre ? "pre15" : "due"}`;
         if (window.localStorage.getItem(firedKey)) continue;
         window.localStorage.setItem(firedKey, "1");
         showCareNotification(
-          `Medicine Time (${dose.scheduled_time_label}): ${dose.brand_name}`,
-          `Namaste ${todayData.care_profile.display_name} ji, it's time for ${dose.brand_name} (${dose.timing_instruction}).`
+          isPre
+            ? `15-Min Pre-Alert (${dose.scheduled_time_label}): ${dose.brand_name}`
+            : `Medicine Time (${dose.scheduled_time_label}): ${dose.brand_name}`,
+          isPre
+            ? `Namaste ${todayData.care_profile.display_name} ji, ${dose.brand_name} in 15 mins — check Telegram or tap Taken.`
+            : `Namaste ${todayData.care_profile.display_name} ji, it's time for ${dose.brand_name} (${dose.timing_instruction}).`
         );
-        triggerFreeCareCall();
+        if (!isPre) {
+          triggerFreeCareCall();
+        }
         break;
       }
     };

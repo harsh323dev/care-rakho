@@ -46,6 +46,7 @@ interface ChannelsTabProps {
   onDispatchReminder: (payload: {
     channel: "telegram";
     simulate_unanswered: boolean;
+    stage?: "pre_15m" | "platform_due" | "auto_call_30m" | "caretaker_call_60m";
   }) => Promise<{ status?: string; reminder_text?: string; call_script?: string; error?: string }>;
   onTriggerCareCall?: (customScript?: string) => void;
   onEnableNotifications?: () => Promise<void>;
@@ -199,14 +200,18 @@ export function ChannelsTab({
     }
   }
 
-  async function triggerReminderOrCall(ringCareCallNow: boolean) {
+  async function triggerReminderOrCall(
+    ringCareCallNow: boolean,
+    explicitStage?: "pre_15m" | "platform_due" | "auto_call_30m" | "caretaker_call_60m"
+  ) {
     setBusy(true);
     try {
       const res = await onDispatchReminder({
         channel: "telegram",
-        simulate_unanswered: ringCareCallNow,
+        simulate_unanswered: ringCareCallNow || explicitStage === "auto_call_30m",
+        stage: explicitStage,
       });
-      if (ringCareCallNow) {
+      if (ringCareCallNow || explicitStage === "auto_call_30m") {
         onTriggerCareCall?.(res.call_script);
         return;
       }
@@ -227,7 +232,7 @@ export function ChannelsTab({
           {
             id: `bot-rem-${Date.now()}`,
             sender: "bot",
-            text: `⏰ Reminder: ${res.reminder_text}`,
+            text: res.reminder_text || "",
             time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
             type: "text",
           },
@@ -634,19 +639,39 @@ export function ChannelsTab({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => triggerReminderOrCall(false)}
+                  onClick={() => triggerReminderOrCall(false, "pre_15m")}
                   className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-sky-300 bg-white px-3 text-xs font-bold text-sky-900 transition hover:bg-sky-50 disabled:pointer-events-none disabled:opacity-50"
                 >
-                  Send Telegram Reminder
+                  1. -15m Telegram Alert
                 </button>
 
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => triggerReminderOrCall(true)}
+                  onClick={() => triggerReminderOrCall(false, "platform_due")}
+                  className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold text-amber-900 transition hover:bg-amber-50 disabled:pointer-events-none disabled:opacity-50"
+                >
+                  2. Platform Due Alert
+                </button>
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => triggerReminderOrCall(true, "auto_call_30m")}
                   className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 text-xs font-bold text-white shadow-sm transition hover:bg-rose-700 disabled:pointer-events-none disabled:opacity-50"
                 >
-                  <PhoneCall className="h-3.5 w-3.5" /> Ring Care Call Now
+                  <PhoneCall className="h-3.5 w-3.5" /> 3. 30m Patient Call
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => triggerReminderOrCall(false, "caretaker_call_60m")}
+                  className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3 text-xs font-bold text-rose-900 transition hover:bg-rose-100 disabled:pointer-events-none disabled:opacity-50"
+                >
+                  4. 60m Escalate Caretaker
                 </button>
               </div>
 
@@ -705,6 +730,15 @@ export function ChannelsTab({
                 className="inline-flex min-h-[36px] items-center justify-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 px-3 text-xs font-bold text-emerald-900 transition hover:bg-emerald-100 disabled:opacity-50"
               >
                 <Sparkles className="h-3.5 w-3.5" /> Get Login PIN
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleSendText("Aaj ka din bahut khush raha, bachon ke liye ek story!")}
+                className="inline-flex min-h-[36px] items-center justify-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-950 transition hover:bg-amber-100 disabled:opacity-50"
+              >
+                💛 Share Family Story
               </button>
             </div>
           </section>

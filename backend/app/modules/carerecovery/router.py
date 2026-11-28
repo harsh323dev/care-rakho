@@ -181,6 +181,23 @@ async def log_dose_event(
     ):
         regimen.remaining_units -= 1
 
+    # Clear active dose reminder / caretaker escalation alerts once dose status is explicitly updated
+    if next_status in {"confirmed_intake", "reported_missed"}:
+        open_alerts = list(
+            (
+                await db.scalars(
+                    select(SafetyAlert).where(
+                        SafetyAlert.care_profile_id == dose.care_profile_id,
+                        SafetyAlert.is_acknowledged.is_(False),
+                        SafetyAlert.alert_type == "missed_dose",
+                    )
+                )
+            ).all()
+        )
+        for al in open_alerts:
+            al.is_acknowledged = True
+            al.acknowledged_by_user_id = payload.actor_user_id
+
     if next_status == "reported_missed" and regimen is not None:
         db.add(
             SafetyAlert(
