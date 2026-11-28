@@ -280,3 +280,45 @@ export interface FamilyMomentsResponse {
   reunion_schedule: string;
   moments: FamilyMomentItem[];
 }
+
+export interface DailyConnectBundle {
+  date: string;
+  tidbit: {
+    topic: string;
+    title_hi: string;
+    title_en: string;
+    summary_hi: string;
+    summary_en: string;
+  };
+  joke: {
+    joke_hi: string;
+    joke_en: string;
+  };
+  puzzles: Array<{
+    id: string;
+    question_hi: string;
+    question_en: string;
+    options: string[];
+    correct_index: number;
+  }>;
+  leaderboard: Array<{
+    user_id: string;
+    name: string;
+    points: number;
+    answered_today: string[];
+  }>;
+  reactions: Array<{
+    id: string;
+    author_name: string;
+    target: string;
+    note: string;
+    created_at: string;
+  }>;
+  saved_caretakers: Array<{
+    name: string;
+    relationship: string;
+    phone_number: string;
+    telegram_username: string;
+    email: string;
+  }>;
+}

@@ -19,7 +19,6 @@ from app.core.config import Settings
 from app.core.telegram_client import send_telegram_message
 from app.db.models import (
     AppSetting,
-    CareCircleMembership,
     CareProfile,
     ChannelEvent,
     ChannelLink,
@@ -149,9 +148,10 @@ async def execute_escalation_stage(
 
     if stage == "pre_15m":
         msg = (
-            f"⏰ 15-Min Pre-Reminder — Namaste {profile.display_name} ji!\n\n"
-            f"15 minute mein aapki dawai ({med_summary}) ka samay ho raha hai.\n"
-            "Kya aapne dawai le li hai ya taiyaar hain? Neeche button dabayein:"
+            f"🇮🇳 हिन्दी:\n"
+            f"⏰ 15 मिनट पहले अलर्ट — नमस्ते {profile.display_name} जी! 15 मिनट में आपकी दवाई ({med_summary}) का समय हो रहा है। कृपया दवाई लेकर 'हाँ, दवाई ले ली' दबाएँ।\n\n"
+            f"🇬🇧 English:\n"
+            f"15-Min Pre-Reminder for {profile.display_name}: {med_summary} is due in 15 minutes. Tap a button below once ready or taken:"
         )
         await _send_to_profile_telegram(
             db, profile.id, msg, settings, reply_markup=dose_inline_keyboard(app_url)
@@ -183,9 +183,10 @@ async def execute_escalation_stage(
 
     if stage == "platform_due":
         msg = (
-            f"🔔 Dose Time Alert — {profile.display_name} ji!\n\n"
-            f"Aapki dawai ({med_summary}) ka samay ho gaya hai aur abhi tak confirmation nahi mila.\n"
-            "Kripya dawai lekar turant 'Haan, Dawai Le Li' dabayein (main platform par bhi alert dikh raha hai)."
+            f"🇮🇳 हिन्दी:\n"
+            f"🔔 दवाई का समय — नमस्ते {profile.display_name} जी, आपकी दवाई ({med_summary}) का समय हो गया है और अभी कन्फ़र्म नहीं हुई है।\n\n"
+            f"🇬🇧 English:\n"
+            f"Dose Time Alert: {med_summary} is due now on the CareRakho website & bot. Please confirm intake:"
         )
         await _send_to_profile_telegram(
             db, profile.id, msg, settings, reply_markup=dose_inline_keyboard(app_url)
@@ -263,46 +264,27 @@ async def execute_escalation_stage(
             "live_twilio_placed": live_called,
         }
 
-    # Stage 4: caretaker_call_60m -> Notify ALL active CareCircle caregivers to call and clarify!
-    caretaker_msg = (
-        f"🚨 Caretaker Attention Needed ({profile.display_name}):\n\n"
-        f"It has been 30–60 minutes across repeated reminders and {profile.display_name} has not updated {med_summary}.\n"
-        f"📞 Please call {profile.display_name} at {profile.emergency_contact} to clarify and confirm below:"
+    # Stage 4: caretaker_call_60m -> Notify ALL active CareCircle caregivers & saved phones via Bot Middleman!
+    from app.modules.carecircle.connect import deliver_message_via_bot_middleman
+
+    caretaker_msg_en = (
+        f"Caretaker Attention Needed ({profile.display_name}): 30–60 minutes passed across repeated reminders "
+        f"and {profile.display_name} has not updated {med_summary}. Please call {profile.emergency_contact} to clarify."
     )
-    memberships = list(
-        (
-            await db.scalars(
-                select(CareCircleMembership).where(
-                    CareCircleMembership.care_profile_id == profile.id,
-                    CareCircleMembership.status == "active",
-                    CareCircleMembership.can_receive_alerts.is_(True),
-                )
-            )
-        ).all()
+    caretaker_msg_hi = (
+        f"🚨 केयरटेकर ध्यान दें ({profile.display_name}): 30–60 मिनट और कई रिमाइंडर के बाद भी "
+        f"{profile.display_name} ने {med_summary} कन्फ़र्म नहीं किया है। कृपया {profile.emergency_contact} पर कॉल करके पुष्टि करें।"
     )
-    cg_user_ids = {m.caregiver_user_id for m in memberships}
-    cg_user_ids.discard(profile.owner_user_id)
-    caretakers_pinged = 0
-    if cg_user_ids:
-        cg_links = list(
-            (
-                await db.scalars(
-                    select(ChannelLink).where(
-                        ChannelLink.user_id.in_(cg_user_ids),
-                        ChannelLink.channel == "telegram",
-                    )
-                )
-            ).all()
-        )
-        for lk in cg_links:
-            chat_id = lk.sender_handle.replace("tg:", "").strip()
-            if chat_id.isdigit() and await send_telegram_message(
-                chat_id,
-                caretaker_msg,
-                settings,
-                reply_markup=caretaker_inline_keyboard(profile.id, app_url),
-            ):
-                caretakers_pinged += 1
+    caretaker_msg = f"🇮🇳 हिन्दी:\n{caretaker_msg_hi}\n\n🇬🇧 English:\n{caretaker_msg_en}"
+
+    delivery = await deliver_message_via_bot_middleman(
+        db,
+        profile=profile,
+        text_msg=caretaker_msg,
+        settings=settings,
+        reply_markup=caretaker_inline_keyboard(profile.id, app_url),
+    )
+    caretakers_pinged = int(delivery.get("telegram_sent") or 0)
 
     db.add(
         ChannelEvent(
@@ -323,11 +305,8 @@ async def execute_escalation_stage(
         alert_type="missed_dose",
         severity="urgent",
         title=f"Caretaker Call Needed: {profile.display_name} No Response (30-60m)",
-        message_en=caretaker_msg,
-        message_hi=(
-            f"🚨 {profile.display_name} ji ne 30-60 minute aur baar-baar reminders ke baad bhi {med_summary} confirm nahi kiya. "
-            f"Kripya unhe {profile.emergency_contact} par call karke verify karein."
-        ),
+        message_en=caretaker_msg_en,
+        message_hi=caretaker_msg_hi,
         source_citation="CareRakho Stage-4 Caretaker Escalation",
     )
     db.add(alert)

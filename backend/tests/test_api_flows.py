@@ -1513,6 +1513,120 @@ async def test_bot_first_4stage_escalation_callbacks_and_bot_moment_capture(
     assert any("park mein ghoom" in m["story_text"] for m in moments["moments"])
 
 
+@pytest.mark.asyncio
+async def test_bot_3step_setup_gate_devanagari_caretaker_phone_and_daily_brain_game(
+    api_client: AsyncClient,
+) -> None:
+    chat_id = 777666555
+
+    # 1. Cold start -> Setup incomplete; daily med query MUST be gated behind 3-step setup
+    cold = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "/start"}},
+    )
+    assert cold.status_code == 200 and "🇮🇳 हिन्दी:" in cold.json()["reply"]
+
+    blocked = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "💊 आज कौन सी दवाई?"}},
+    )
+    assert blocked.status_code == 200 and blocked.json()["status"] == "setup_required"
+
+    # Step 1: Details inside Bot
+    await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "📝 1. मेरा विवरण (Details)"}},
+    )
+    d_save = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "Kamla Devi, 72, +919822223333"}},
+    )
+    assert d_save.status_code == 200 and d_save.json()["status"] == "details_saved"
+
+    # Step 2: Caretaker via Phone Number inside Bot
+    await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "👨‍👩‍👧 2. केयरटेकर जोड़ें (Caretaker)"}},
+    )
+    c_save = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "Ravi, Son, +919811110000"}},
+    )
+    assert c_save.status_code == 200 and c_save.json()["status"] == "caretaker_saved"
+
+    # Still gated until Step 3 (Medicine/Rx) is added!
+    blocked2 = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "💊 आज कौन सी दवाई?"}},
+    )
+    assert blocked2.status_code == 200 and blocked2.json()["status"] == "setup_required"
+
+    # Step 3: Medicine added directly inside Bot
+    await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "💊 3. दवाई / पर्चा जोड़ें (Add Rx)"}},
+    )
+    m_save = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "Dolo 650 1-0-1 After food 5 days"}},
+    )
+    assert m_save.status_code == 200 and m_save.json()["status"] == "rx_added"
+
+    # Now ALL 3 steps done -> Full daily menu unlocked with separated Devanagari Hindi + English!
+    unlocked = await api_client.post(
+        "/api/v1/channels/telegram/webhook",
+        json={"message": {"chat": {"id": chat_id}, "from": {"id": chat_id}, "text": "💊 आज कौन सी दवाई?"}},
+    )
+    assert unlocked.status_code == 200
+    assert unlocked.json().get("status") != "setup_required"
+    assert "🇮🇳 हिन्दी:" in unlocked.json()["reply"]
+    assert "दवाइयाँ" in unlocked.json()["reply"]
+    assert "🇬🇧 English:" in unlocked.json()["reply"]
+    assert "Dolo 650" in unlocked.json()["reply"]
+
+    # 2. Multi-channel Phone Caretaker Invite (WhatsApp/SMS/Call/Telegram, NOT email-only) + Daily Brain Game
+    reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={"display_name": "Web Parent", "email": "game.parent@example.com", "password": "Password123!"},
+    )
+    uid, pid = reg.json()["user"]["id"], reg.json()["care_profile_id"]
+
+    phone_inv = await api_client.post(
+        "/api/v1/family/caregivers/invite",
+        json={
+            "actor_user_id": uid,
+            "care_profile_id": pid,
+            "caregiver_identifier": "+919877766655",
+            "caregiver_name": "Neha",
+            "relationship_label": "Daughter",
+        },
+    )
+    assert phone_inv.status_code == 201
+    inv_data = phone_inv.json()
+    assert "wa.me/919877766655" in inv_data["whatsapp_url"]
+    assert "sms:+919877766655" in inv_data["sms_url"]
+    assert "tel:+919877766655" in inv_data["tel_url"]
+    assert "t.me/share/url" in inv_data["telegram_share_url"]
+
+    dc = await api_client.get(f"/api/v1/family/profiles/{pid}/daily-connect", params={"actor_user_id": uid})
+    assert dc.status_code == 200
+    bundle = dc.json()
+    assert len(bundle["puzzles"]) == 3
+    p0 = bundle["puzzles"][0]
+
+    ans = await api_client.post(
+        f"/api/v1/family/profiles/{pid}/daily-connect/answer",
+        json={"actor_user_id": uid, "puzzle_id": p0["id"], "selected_index": p0["correct_index"]},
+    )
+    assert ans.status_code == 200 and ans.json()["awarded_points"] == 10
+
+    react = await api_client.post(
+        f"/api/v1/family/profiles/{pid}/daily-connect/react",
+        json={"actor_user_id": uid, "target": "joke", "note": "Haha loved it!"},
+    )
+    assert react.status_code == 200 and len(react.json()["reactions"]) == 1
+
+
 
 
 

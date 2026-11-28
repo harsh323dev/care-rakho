@@ -52,13 +52,30 @@ from app.db.models import (
     DoseEvent,
     FamilyMoment,
     MedicationRegimen,
+    Prescription,
     SafetyAlert,
     User,
 )
 from app.modules.auth.router import _hash_password
+from app.modules.carecircle.connect import load_saved_caretakers
 from app.modules.carecircle.permissions import assert_profile_access
 from app.modules.carerx.adapters import extract_prescription_content
 from app.modules.carerx.router import _create_pending_rx_from_drafts
+from app.modules.channels.bot_onboarding import (
+    apply_bot_caretaker_step,
+    apply_bot_details_step,
+    apply_bot_quick_medicine_step,
+    build_daily_connect_telegram_payload,
+    format_bilingual,
+    get_bot_setup_state,
+    get_bot_step,
+    handle_caretaker_join_start,
+    keyboard_for_setup,
+    render_setup_status_message,
+    score_telegram_quiz_answer,
+    set_bot_step,
+    setup_inline_keyboard,
+)
 from app.modules.channels.escalation import (
     IST,
     dose_inline_keyboard,
@@ -238,14 +255,26 @@ async def _ingest_channel_rx_photo(
         drafts=extraction.regimens,
     )
 
-    reply_hi = (
-        f"Dhanyavaad! Aapki parchi ({rx.reference_code}) CareRakho par save ho gayi hai. "
-        "Caretaker ya aap website par isey verify karke schedule chalu kar sakte hain."
-    )
-    reply_en = (
-        f"Received! Prescription {rx.reference_code} is saved safely. "
-        "Review and activate the schedule on the CareRakho Caretaker dashboard."
-    )
+    extracted_names = [d.brand_name for d in extraction.regimens]
+    if extracted_names:
+        med_str = ", ".join(extracted_names)
+        reply_hi = (
+            f"✅ आपकी पर्ची ({rx.reference_code}) से {len(extracted_names)} दवाई निकाली गई: {med_str}।\n"
+            "नीचे 'हाँ, सभी दवाइयाँ चालू करें' दबाकर शेड्यूल शुरू करें।"
+        )
+        reply_en = (
+            f"Prescription {rx.reference_code} extracted {len(extracted_names)} medicine(s): {med_str}. "
+            "Tap below to activate your daily reminders."
+        )
+    else:
+        reply_hi = (
+            f"धन्यवाद! आपकी पर्ची ({rx.reference_code}) सुरक्षित सहेजी गई है। "
+            "अब चैट में दवाई का नाम लिखें (जैसे: Dolo 650 1-0-1) या वेबसाइट पर जोड़ें।"
+        )
+        reply_en = (
+            f"Received! Prescription {rx.reference_code} is saved. Type a medicine name in chat "
+            "(e.g. 'Dolo 650 1-0-1 After food') or review on the CareRakho dashboard."
+        )
 
     event = ChannelEvent(
         care_profile_id=care_profile_id,
@@ -267,6 +296,7 @@ async def _ingest_channel_rx_photo(
         "prescription_id": rx.id,
         "reference_code": rx.reference_code,
         "extraction_source": extraction.extraction_source,
+        "extracted_medicines": extracted_names,
         "reply_hi": reply_hi,
         "reply_en": reply_en,
         "event_id": event.id,
@@ -1334,14 +1364,113 @@ async def _handle_telegram_callback(
     )
     app_url = settings.frontend_public_url.rstrip("/")
 
+    if data in {"setup:details", "setup:caretaker", "setup:rx"}:
+        step_target = {
+            "setup:details": "await_details",
+            "setup:caretaker": "await_caretaker",
+            "setup:rx": "await_rx",
+        }[data]
+        await set_bot_step(db, sender, step_target)
+        await db.commit()
+        prompts_map = {
+            "setup:details": format_bilingual(
+                "कृपया अपना नाम, उम्र और फ़ोन नंबर लिखकर भेजें।\nउदाहरण: रमेश शर्मा, 68, +919876543210",
+                "Please reply with your Full Name, Age & Phone.\nExample: Ramesh Sharma, 68, +919876543210",
+            ),
+            "setup:caretaker": format_bilingual(
+                "कृपया केयरटेकर / परिवार सदस्य का नाम, रिश्ता और WhatsApp/फ़ोन नंबर या @Telegram या Email भेजें।\nउदाहरण: Priya, Daughter, +919876543210",
+                "Send Caretaker Name, Relationship & WhatsApp/Phone, @Telegram, or Email.\nExample: Priya, Daughter, +919876543210",
+            ),
+            "setup:rx": format_bilingual(
+                "📸 अपनी डॉक्टर की पर्ची (Prescription) की फ़ोटो या PDF भेजें!\nया सीधे दवाई लिखें, जैसे: Dolo 650 1-0-1 After food 5 days",
+                "Send a photo/PDF of your prescription, OR type a medicine directly (e.g. 'Dolo 650 1-0-1 After food 5 days').",
+            ),
+        }
+        setup_state = await get_bot_setup_state(db, profile)
+        await _send_telegram_reply(
+            chat_id,
+            prompts_map[data],
+            settings,
+            override_token=effective_token,
+            reply_markup=keyboard_for_setup(setup_state),
+        )
+        return {"ok": True, "callback": data, "reply": prompts_map[data]}
+
+    if data.startswith("rx_activate:"):
+        rx_id = data.split(":", 1)[1]
+        regs = list(
+            (await db.scalars(select(MedicationRegimen).where(MedicationRegimen.prescription_id == rx_id))).all()
+        )
+        rx_obj = await db.get(Prescription, rx_id)
+        if rx_obj is not None:
+            rx_obj.verification_status = "verified"
+            rx_obj.verified_by_user_id = owner_id
+            rx_obj.verified_at = datetime.now(UTC)
+        today = date.today()
+        names: list[str] = []
+        for reg in regs:
+            reg.confidence_status = "high"
+            reg.uncertain_fields_json = []
+            reg.is_active = True
+            names.append(reg.brand_name)
+            for s in (reg.schedule_slots_json or ["morning"]):
+                if s == "sos":
+                    continue
+                db.add(
+                    DoseEvent(
+                        regimen_id=reg.id,
+                        care_profile_id=reg.care_profile_id,
+                        scheduled_date=today,
+                        slot_label=s,
+                        scheduled_time_label={"morning": "08:00 AM", "afternoon": "01:30 PM", "night": "09:00 PM"}.get(s, "09:00 AM"),
+                        status="scheduled",
+                        confirmation_source="system_schedule",
+                    )
+                )
+        await db.commit()
+        setup_state = await get_bot_setup_state(db, profile)
+        msg_done = format_bilingual(
+            f"✅ {', '.join(names)} अब आपके रोज़ के शेड्यूल में चालू हो गई हैं!",
+            f"Activated {', '.join(names)}! Daily reminders & Bot menu updated.",
+        )
+        await _send_telegram_reply(
+            chat_id, msg_done, settings, override_token=effective_token, reply_markup=keyboard_for_setup(setup_state)
+        )
+        return {"ok": True, "callback": data, "reply": msg_done}
+
+    if data == "cmd:daily_connect":
+        dc_text, dc_kb = build_daily_connect_telegram_payload(profile, app_url)
+        await _send_telegram_reply(
+            chat_id, dc_text, settings, override_token=effective_token, reply_markup=dc_kb
+        )
+        return {"ok": True, "callback": data, "reply": dc_text}
+
+    if data.startswith("quiz:"):
+        parts = data.split(":")
+        puzzle_id = parts[2] if len(parts) > 2 else "p1"
+        choice = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        actor_u = await db.get(User, owner_id) or User(id=owner_id, slug="member", display_name=profile.display_name)
+        ok, awarded, total_pts, correct_ans = await score_telegram_quiz_answer(
+            db, profile=profile, actor=actor_u, puzzle_id=puzzle_id, selected_idx=choice
+        )
+        q_msg = format_bilingual(
+            (f"🎉 बिल्कुल सही जवाब! +{awarded} अंक (कुल: {total_pts} अंक)!" if ok else f"😊 अच्छा प्रयास! सही उत्तर था: {correct_ans} (आपके कुल अंक: {total_pts})।"),
+            (f"Correct answer! +{awarded} Brain Points (Total: {total_pts} pts)." if ok else f"Good try! Correct answer: {correct_ans} (Total score: {total_pts} pts)."),
+        )
+        setup_state = await get_bot_setup_state(db, profile)
+        await _send_telegram_reply(
+            chat_id, q_msg, settings, override_token=effective_token, reply_markup=keyboard_for_setup(setup_state)
+        )
+        return {"ok": True, "callback": data, "reply": q_msg}
+
     if data in {"dose:confirm", "dose:miss"}:
         transcript = "Haan, dawai le li" if data == "dose:confirm" else "Skipped dose"
         res = await execute_voice_turn(
             db=db, settings=settings, care_profile_id=profile.id, actor_user_id=owner_id, transcript=transcript
         )
-        reply_msg = f"{res.get('reply_hi', '')}\n\n{res.get('reply_en', '')}".strip()
+        reply_msg = format_bilingual(str(res.get("reply_hi") or ""), str(res.get("reply_en") or ""))
         if data == "dose:confirm":
-            reply_msg += "\n\n💛 Aaj apno ke liye ek chhota sandesh ya 1-min gaana/video share karein?"
+            reply_msg += "\n\n💛 अपनों के लिए 1-मिनट वीडियो, गाना या आज की बात साझा करें / Share a short moment with family:"
         await db.commit()
         await _send_telegram_reply(
             chat_id, reply_msg, settings, override_token=effective_token, reply_markup=_family_moment_keyboard(app_url)
@@ -1352,7 +1481,7 @@ async def _handle_telegram_callback(
         res = await execute_voice_turn(
             db=db, settings=settings, care_profile_id=profile.id, actor_user_id=owner_id, transcript="Aaj kaunsi dawai leni hai?"
         )
-        reply_msg = f"{res.get('reply_hi', '')}\n\n{res.get('reply_en', '')}".strip()
+        reply_msg = format_bilingual(str(res.get("reply_hi") or ""), str(res.get("reply_en") or ""))
         await _send_telegram_reply(
             chat_id, reply_msg, settings, override_token=effective_token, reply_markup=dose_inline_keyboard(app_url)
         )
@@ -1659,6 +1788,24 @@ async def _handle_telegram_message(
         display_hint=tg_full_name or None,
     )
 
+    # Support deep-link "/start join_<profile_slug>" so invited caretakers join via Bot immediately!
+    join_match = re.match(r"^/start(?:@\S+)?\s+join_([a-z0-9-]+)$", text, re.IGNORECASE)
+    if join_match:
+        joiner_user = await db.get(User, owner_id)
+        if joiner_user is not None:
+            _, join_reply = await handle_caretaker_join_start(
+                db,
+                profile_slug=join_match.group(1).lower(),
+                joiner_user=joiner_user,
+                joiner_profile_id=profile.id,
+                settings=settings,
+            )
+            setup_state = await get_bot_setup_state(db, profile)
+            await _send_telegram_reply(
+                chat_id, join_reply, settings, override_token=effective_token, reply_markup=keyboard_for_setup(setup_state)
+            )
+            return {"ok": True, "status": "caretaker_joined", "reply": join_reply}
+
     if msg.get("photo"):
         largest = msg["photo"][-1]
         downloaded = await _download_telegram_file(largest["file_id"], settings, override_token=effective_token)
@@ -1675,8 +1822,25 @@ async def _handle_telegram_message(
                 channel="telegram",
                 sender_handle=sender,
             )
+            await set_bot_step(db, sender, None)
+            await db.commit()
+            extracted_names = list(res.get("extracted_medicines") or [])
+            setup_state = await get_bot_setup_state(db, profile)
+            rx_kb: dict[str, object] = (
+                {
+                    "inline_keyboard": [
+                        [{"text": "✅ हाँ, सभी दवाइयाँ चालू करें (Activate Schedule)", "callback_data": f"rx_activate:{res['prescription_id']}"}],
+                    ]
+                }
+                if extracted_names
+                else keyboard_for_setup(setup_state)
+            )
             await _send_telegram_reply(
-                chat_id, f"{res['reply_hi']}\n\n{res['reply_en']}", settings, override_token=effective_token
+                chat_id,
+                format_bilingual(str(res["reply_hi"]), str(res["reply_en"])),
+                settings,
+                override_token=effective_token,
+                reply_markup=rx_kb,
             )
             return {"ok": True, **res}
 
@@ -1684,7 +1848,7 @@ async def _handle_telegram_message(
     name_update = _extract_name_update(text)
     if name_update is not None:
         if not name_update:
-            ask_name = "Kripya apna pehla naam likhein, jaise: /name Harsh"
+            ask_name = format_bilingual("कृपया अपना पहला नाम लिखें, जैसे: /name Harsh", "Please send your first name, e.g. /name Harsh")
             await _send_telegram_reply(chat_id, ask_name, settings, override_token=effective_token)
             return {"ok": True, "reply": ask_name}
         owner_user = await db.get(User, owner_id)
@@ -1692,20 +1856,170 @@ async def _handle_telegram_message(
             owner_user.display_name = name_update[:120]
         profile.display_name = name_update[:120]
         await db.commit()
-        named_msg = (
-            f"Bahut accha {profile.display_name} ji! 🙏 Maine aapka naam save kar liya hai.\n\n"
-            "Ab aap niche diye buttons se apni dawai check kar sakte hain, parchi ki photo bhej sakte hain, ya 'LOGIN' dabakar website open kar sakte hain."
+        setup_state = await get_bot_setup_state(db, profile)
+        named_msg = format_bilingual(
+            f"बहुत अच्छा {profile.display_name} जी! 🙏 मैंने आपका नाम सेव कर लिया है।",
+            f"Saved your name as {profile.display_name} ji! Finish any remaining setup steps below.",
         )
-        await _send_telegram_reply(chat_id, named_msg, settings, override_token=effective_token)
+        await _send_telegram_reply(
+            chat_id, named_msg, settings, override_token=effective_token, reply_markup=setup_inline_keyboard(setup_state)
+        )
         return {"ok": True, "reply": named_msg}
 
-    # Deep-link "/start login" or "/login"
-    if text.lower().startswith("/login") or re.match(r"^/start(?:@\S+)?\s+login$", text, re.IGNORECASE):
-        text = "LOGIN"
+    # Guided Setup Step Buttons
+    if text.startswith("📝") or "मेरा विवरण" in text or text.lower() in {"/details", "add details"}:
+        await set_bot_step(db, sender, "await_details")
+        await db.commit()
+        msg_d = format_bilingual(
+            "कृपया अपना नाम, उम्र और फ़ोन नंबर लिखें।\nउदाहरण: रमेश शर्मा, 68, +919876543210",
+            "Please send your Full Name, Age & Phone.\nExample: Ramesh Sharma, 68, +919876543210",
+        )
+        await _send_telegram_reply(chat_id, msg_d, settings, override_token=effective_token)
+        return {"ok": True, "reply": msg_d}
 
-    # /meds shortcut command
-    if text.lower().startswith("/meds") or "aaj kaunsi dawai" in text.lower():
+    if text.startswith("👨‍👩‍👧 2.") or "केयरटेकर जोड़ें" in text or text.lower().startswith("/caretaker"):
+        await set_bot_step(db, sender, "await_caretaker")
+        await db.commit()
+        msg_c = format_bilingual(
+            "केयरटेकर / परिवार सदस्य का नाम, रिश्ता और WhatsApp/फ़ोन नंबर या @Telegram या Email भेजें।\nउदाहरण: Priya, Daughter, +919876543210",
+            "Send Caretaker Name, Relationship & WhatsApp/Phone, @Telegram, or Email.\nExample: Priya, Daughter, +919876543210",
+        )
+        await _send_telegram_reply(chat_id, msg_c, settings, override_token=effective_token)
+        return {"ok": True, "reply": msg_c}
+
+    if text.startswith("💊 3.") or "दवाई / पर्चा जोड़ें" in text or "और दवाई / केयरटेकर" in text or text.lower() == "/addmed":
+        await set_bot_step(db, sender, "await_rx")
+        await db.commit()
+        msg_r = format_bilingual(
+            "📸 डॉक्टर की पर्ची की फ़ोटो या PDF भेजें!\nया सीधे चैट में दवाई लिखें (जैसे: Dolo 650 1-0-1 After food 5 days)।\nअधिक केयरटेकर जोड़ने के लिए /caretaker लिखें।",
+            "Send your prescription photo/PDF OR type medicine shorthand (e.g. 'Dolo 650 1-0-1 After food 5 days'). Send /caretaker to add another caretaker.",
+        )
+        await _send_telegram_reply(chat_id, msg_r, settings, override_token=effective_token)
+        return {"ok": True, "reply": msg_r}
+
+    if text.startswith("📊") or "सेटअप स्थिति" in text or text.lower().startswith("/setup"):
+        setup_state = await get_bot_setup_state(db, profile)
+        status_msg = render_setup_status_message(profile, setup_state)
+        await _send_telegram_reply(
+            chat_id, status_msg, settings, override_token=effective_token, reply_markup=setup_inline_keyboard(setup_state)
+        )
+        return {"ok": True, "setup": setup_state, "reply": status_msg}
+
+    # Handle active multi-step setup replies before other intents
+    active_step = await get_bot_step(db, sender)
+    if active_step and text and not text.startswith("/") and "LOGIN" not in text.upper() and "लॉगिन" not in text:
+        if active_step == "await_details":
+            ok_d, reply_d = await apply_bot_details_step(
+                db, profile=profile, owner=await db.get(User, owner_id), raw_text=text
+            )
+            if ok_d:
+                await set_bot_step(db, sender, None)
+                await db.commit()
+                setup_state = await get_bot_setup_state(db, profile)
+                full_d = render_setup_status_message(profile, setup_state)
+                await _send_telegram_reply(
+                    chat_id, full_d, settings, override_token=effective_token, reply_markup=setup_inline_keyboard(setup_state)
+                )
+                return {"ok": True, "status": "details_saved", "reply": full_d}
+            await _send_telegram_reply(chat_id, reply_d, settings, override_token=effective_token)
+            return {"ok": True, "reply": reply_d}
+
+        if active_step == "await_caretaker":
+            ok_c, reply_c, inline_c = await apply_bot_caretaker_step(
+                db, profile=profile, owner_id=owner_id, raw_text=text, settings=settings
+            )
+            if ok_c:
+                await set_bot_step(db, sender, None)
+                await db.commit()
+            setup_state = await get_bot_setup_state(db, profile)
+            await _send_telegram_reply(
+                chat_id,
+                reply_c,
+                settings,
+                override_token=effective_token,
+                reply_markup=inline_c or keyboard_for_setup(setup_state),
+            )
+            if ok_c:
+                await _send_telegram_reply(
+                    chat_id,
+                    render_setup_status_message(profile, setup_state),
+                    settings,
+                    override_token=effective_token,
+                    reply_markup=keyboard_for_setup(setup_state),
+                )
+            return {"ok": True, "status": "caretaker_saved" if ok_c else "retry", "reply": reply_c}
+
+        if active_step == "await_rx":
+            ok_r, reply_r = await apply_bot_quick_medicine_step(
+                db, profile=profile, actor_user_id=owner_id, raw_text=text
+            )
+            if ok_r:
+                await set_bot_step(db, sender, None)
+                await db.commit()
+            setup_state = await get_bot_setup_state(db, profile)
+            await _send_telegram_reply(
+                chat_id, reply_r, settings, override_token=effective_token, reply_markup=keyboard_for_setup(setup_state)
+            )
+            return {"ok": True, "status": "rx_added" if ok_r else "blocked", "reply": reply_r}
+
+    # Normalize keyboard / slash shortcuts BEFORE setup gate
+    if text.lower().startswith("/login") or re.match(r"^/start(?:@\S+)?\s+login$", text, re.IGNORECASE) or "लॉगिन" in text:
+        text = "LOGIN"
+    elif text.lower().startswith("/meds") or "आज कौन सी दवाई" in text or "aaj kaunsi dawai" in text.lower():
         text = "Aaj kaunsi dawai leni hai?"
+    elif text.startswith("✅") or "दवाई ले ली" in text:
+        text = "Haan, dawai le li"
+    elif "खाना खा लूँ" in text:
+        text = "Abhi khana khalu?"
+
+    # Allow /start, /login, LOGIN, /help, and story media seamlessly; gate daily clinical/game actions if setup incomplete
+    setup_state = await get_bot_setup_state(db, profile)
+    active_kb = keyboard_for_setup(setup_state)
+
+    if text.startswith("👨‍👩‍👧 केयरटेकर"):
+        saved_cgs = await load_saved_caretakers(db, profile.id)
+        cg_lines = "\n".join(
+            f"• {c.get('name')} ({c.get('relationship')}) — {c.get('phone_number') or c.get('email') or '@' + c.get('telegram_username', '')}"
+            for c in saved_cgs
+        ) or "कोई नहीं"
+        cg_msg = format_bilingual(
+            f"जुड़े हुए केयरटेकर:\n{cg_lines}\n\nनया केयरटेकर जोड़ने के लिए /caretaker लिखें या परिवार को रविवार रीयूनियन रिमाइंडर भेजें:",
+            f"Connected Caretakers:\n{cg_lines}\n\nType /caretaker to add more, or send a Reunion Nudge:",
+        )
+        await _send_telegram_reply(
+            chat_id, cg_msg, settings, override_token=effective_token, reply_markup=_family_moment_keyboard(settings.frontend_public_url)
+        )
+        return {"ok": True, "reply": cg_msg}
+
+    is_game_cmd = text.lower().startswith("/game") or "ब्रेन गेम" in text or "brain game" in text.lower()
+    is_story_cmd = text.lower().startswith("/story") or "आज की बात" in text or "aaj ki baat" in text.lower() or "family story" in text.lower()
+    is_daily_gated_cmd = (
+        is_game_cmd
+        or is_story_cmd
+        or text in {"Aaj kaunsi dawai leni hai?", "Haan, dawai le li", "Abhi khana khalu?"}
+        or "केयर कॉल" in text
+        or "care call" in text.lower()
+    )
+    if is_daily_gated_cmd and not setup_state["setup_complete"]:
+        gate_msg = render_setup_status_message(profile, setup_state)
+        await _send_telegram_reply(
+            chat_id, gate_msg, settings, override_token=effective_token, reply_markup=setup_inline_keyboard(setup_state)
+        )
+        await _send_telegram_reply(
+            chat_id,
+            format_bilingual("नीचे दिए सेटअप बटन चुनें:", "Use the onboarding buttons below first:"),
+            settings,
+            override_token=effective_token,
+            reply_markup=active_kb,
+        )
+        return {"ok": True, "status": "setup_required", "setup": setup_state, "reply": gate_msg}
+
+    if is_game_cmd:
+        dc_text, dc_kb = build_daily_connect_telegram_payload(profile, settings.frontend_public_url)
+        await _send_telegram_reply(
+            chat_id, dc_text, settings, override_token=effective_token, reply_markup=dc_kb
+        )
+        return {"ok": True, "status": "daily_connect_game", "reply": dc_text}
 
     # Interactive Family Moment / Story trigger from reply keyboard or command
     if text.lower().startswith("/story") or "aaj ki baat" in text.lower() or "family story" in text.lower():
@@ -1833,24 +2147,30 @@ async def _handle_telegram_message(
         await _send_telegram_reply(chat_id, help_msg, settings, override_token=effective_token)
         return {"ok": True, "reply": help_msg}
 
-    # Explicit /start handler for fresh or returning Telegram users
+    # Explicit /start handler for fresh or returning Telegram users (respecting 3-step setup gate!)
     if text.lower().startswith("/start"):
         has_real_name = not _is_placeholder_name(profile.display_name)
-        name_greeting = f"Namaste {profile.display_name} ji!" if has_real_name else "Namaste ji!"
-        name_prompt = (
-            "Agar aap kisi aur naam se profile rakhna chahein (jaise /name Ramesh), toh woh likh sakte hain.\n"
-            if has_real_name
-            else "Shuru karne ke liye kripya apna pehla naam likhein (jaise: /name Harsh)!\n\n"
-        )
-        start_msg = (
-            f"{name_greeting} 🙏 Swagatam CareRakho Health Bot par.\n"
-            f"{name_prompt}\n"
-            "Neeche diye buttons ya seedha message use karein:\n"
-            "💊 Dawai poochhein: 'Aaj kaunsi dawai leni hai?'\n"
-            "📸 Parchi (prescription) ki photo bhejein\n"
-            "🔑 Website open karne ke liye 'LOGIN' likhein\n\n"
-            f"🆔 Telegram ID: {chat_id}"
-        )
+        name_greeting_hi = f"नमस्ते {profile.display_name} जी!" if has_real_name else "नमस्ते जी!"
+        name_greeting_en = f"Namaste {profile.display_name} ji!" if has_real_name else "Namaste!"
+        if not setup_state["setup_complete"]:
+            start_msg = (
+                format_bilingual(
+                    f"{name_greeting_hi} 🙏 CareRakho हेल्थ बॉट में स्वागत है।\n"
+                    + ("" if has_real_name else "शुरू करने के लिए अपना नाम लिखें (जैसे: /name Harsh)!\n\n")
+                    + "पहले नीचे दिए 3 आसान कदम पूरे करें (विवरण -> केयरटेकर -> दवाई/पर्चा), उसके बाद सभी रोज़ के बटन खुल जाएंगे।",
+                    f"{name_greeting_en} Welcome to CareRakho! "
+                    + ("" if has_real_name else "First set your name using /name Harsh.\n")
+                    + f"Complete the 3-step setup (Details -> Caretaker -> Prescription) below to unlock daily medicines, stories & brain games.\n\nTelegram ID: {chat_id}",
+                )
+            )
+            markup_to_send = setup_inline_keyboard(setup_state)
+        else:
+            start_msg = format_bilingual(
+                f"{name_greeting_hi} 🙏 आपका CareRakho बॉट पूरी तरह तैयार है!\nनीचे दिए बटन दबाकर दवाई पूछें, हाँ दर्ज करें, परिवार के साथ कहानी/वीडियो भेजें या ब्रेन गेम खेलें।",
+                f"{name_greeting_en} Your CareRakho Bot is ready! Use the menu buttons below for meds, meals, family stories, and daily brain games.\nTelegram ID: {chat_id}",
+            )
+            markup_to_send = active_kb
+
         db.add(
             ChannelEvent(
                 care_profile_id=profile.id,
@@ -1866,7 +2186,17 @@ async def _handle_telegram_message(
             )
         )
         await db.commit()
-        await _send_telegram_reply(chat_id, start_msg, settings, override_token=effective_token)
+        await _send_telegram_reply(
+            chat_id, start_msg, settings, override_token=effective_token, reply_markup=active_kb
+        )
+        if not setup_state["setup_complete"]:
+            await _send_telegram_reply(
+                chat_id,
+                render_setup_status_message(profile, setup_state),
+                settings,
+                override_token=effective_token,
+                reply_markup=markup_to_send,
+            )
         return {"ok": True, "reply": start_msg}
 
     generated_pin = _maybe_generate_channel_pin(db, owner_id, "telegram", sender, text)
@@ -1918,10 +2248,10 @@ async def _handle_telegram_message(
         audio_bytes=audio_bytes,
         audio_filename=audio_name,
     )
-    reply_msg = f"{voice_res.get('reply_hi', '')}\n\n{voice_res.get('reply_en', '')}".strip()
+    reply_msg = format_bilingual(str(voice_res.get("reply_hi") or ""), str(voice_res.get("reply_en") or ""))
     if is_new:
         reply_msg = (
-            f"Namaste! 🙏 Swagatam CareRakho mein. Aapka Telegram account link ho gaya hai.\n\n"
+            "🙏 CareRakho में स्वागत है! पहले /setup से 3 कदम पूरे करें।\n\n"
             f"{reply_msg}"
         )
 
@@ -1940,7 +2270,9 @@ async def _handle_telegram_message(
         )
     )
     await db.commit()
-    await _send_telegram_reply(chat_id, reply_msg, settings, override_token=effective_token)
+    await _send_telegram_reply(
+        chat_id, reply_msg, settings, override_token=effective_token, reply_markup=active_kb
+    )
     return {"ok": True, "reply": reply_msg}
 
 

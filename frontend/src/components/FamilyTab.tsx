@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import {
+  Brain,
   CalendarHeart,
   Check,
   ClipboardCopy,
@@ -9,14 +10,19 @@ import {
   FileClock,
   Heart,
   Mail,
+  MessageCircle,
   Mic,
+  Newspaper,
+  PhoneCall,
   RefreshCw,
   Send,
   ShieldCheck,
   ShieldOff,
+  Smile,
   Sparkles,
   Square,
   Trash2,
+  Trophy,
   UserPlus,
   Users,
   Video,
@@ -24,6 +30,7 @@ import {
 import type {
   AppLanguage,
   CaregiverGrant,
+  DailyConnectBundle,
   FamilyMemberCard,
   FamilyMomentsResponse,
   TimelineResponse,
@@ -35,6 +42,11 @@ interface InviteResultState {
   emailSent?: boolean;
   mailtoUrl?: string;
   inviteText?: string;
+  whatsappUrl?: string;
+  telegramShareUrl?: string;
+  smsUrl?: string;
+  telUrl?: string;
+  botJoinLink?: string;
 }
 
 interface FamilyTabProps {
@@ -44,6 +56,7 @@ interface FamilyTabProps {
   selectedProfileId: string;
   timeline: TimelineResponse | null;
   momentsData: FamilyMomentsResponse | null;
+  dailyConnect: DailyConnectBundle | null;
   onSelectProfile: (profileId: string) => void;
   onAcknowledgeAlert: (alertId: string) => Promise<void>;
   onAddMember: (payload: {
@@ -89,7 +102,26 @@ interface FamilyTabProps {
     care_profile_id: string;
     reunion_schedule: string;
     custom_note: string;
-  }) => Promise<{ ok: boolean; shareText?: string; mailtoUrl?: string; telegramNotified?: number }>;
+  }) => Promise<{
+    ok: boolean;
+    shareText?: string;
+    mailtoUrl?: string;
+    whatsappUrl?: string;
+    telegramShareUrl?: string;
+    smsUrl?: string;
+    telUrl?: string;
+    telegramNotified?: number;
+  }>;
+  onAnswerBrainPuzzle?: (
+    careProfileId: string,
+    puzzleId: string,
+    selectedIndex: number
+  ) => Promise<{ correct: boolean; awarded_points: number; total_points: number } | null>;
+  onReactDailyConnect?: (
+    careProfileId: string,
+    target: "tidbit" | "joke",
+    note: string
+  ) => Promise<void>;
 }
 
 export function FamilyTab({
@@ -99,6 +131,7 @@ export function FamilyTab({
   selectedProfileId,
   timeline,
   momentsData,
+  dailyConnect,
   onSelectProfile,
   onAcknowledgeAlert,
   onAddMember,
@@ -109,6 +142,8 @@ export function FamilyTab({
   onReactMoment,
   onDeleteMoment,
   onSendReunionNudge,
+  onAnswerBrainPuzzle,
+  onReactDailyConnect,
 }: FamilyTabProps) {
   const [showAddMember, setShowAddMember] = useState(false);
   const [newName, setNewName] = useState("");
@@ -138,8 +173,14 @@ export function FamilyTab({
   const [nudgeResult, setNudgeResult] = useState<{
     shareText?: string;
     mailtoUrl?: string;
+    whatsappUrl?: string;
+    telegramShareUrl?: string;
+    smsUrl?: string;
+    telUrl?: string;
     telegramNotified?: number;
   } | null>(null);
+  const [tidbitNote, setTidbitNote] = useState("");
+  const [quizFeedback, setQuizFeedback] = useState<Record<string, string>>({});
   const [nudgeBusy, setNudgeBusy] = useState(false);
   const [momentMediaFile, setMomentMediaFile] = useState<File | Blob | null>(null);
   const [momentMediaName, setMomentMediaName] = useState("");
@@ -521,7 +562,7 @@ export function FamilyTab({
                 type="text"
                 value={inviteEmail}
                 onChange={(e) => setInviteEmail(e.target.value)}
-                placeholder="Caregiver Gmail / email or handle"
+                placeholder="Phone (+91...), @Telegram, or Email"
                 className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
               />
               <div className="flex gap-2">
@@ -554,9 +595,45 @@ export function FamilyTab({
               }`}
             >
               <p className="font-semibold">{inviteResult.message}</p>
-              {inviteResult.ok && !inviteResult.emailSent && (
+              {inviteResult.ok && (
                 <div className="mt-2.5 flex flex-wrap gap-2">
-                  {inviteResult.mailtoUrl && (
+                  {inviteResult.whatsappUrl && (
+                    <a
+                      href={inviteResult.whatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3 font-bold text-white hover:bg-emerald-700"
+                    >
+                      <MessageCircle className="h-3.5 w-3.5" /> Send via WhatsApp
+                    </a>
+                  )}
+                  {inviteResult.telegramShareUrl && (
+                    <a
+                      href={inviteResult.telegramShareUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-sky-600 px-3 font-bold text-white hover:bg-sky-700"
+                    >
+                      <Send className="h-3.5 w-3.5" /> Share via Telegram Bot
+                    </a>
+                  )}
+                  {inviteResult.smsUrl && (
+                    <a
+                      href={inviteResult.smsUrl}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 font-bold text-slate-800 hover:bg-slate-100"
+                    >
+                      SMS Invite
+                    </a>
+                  )}
+                  {inviteResult.telUrl && (
+                    <a
+                      href={inviteResult.telUrl}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 font-bold text-slate-800 hover:bg-slate-100"
+                    >
+                      <PhoneCall className="h-3.5 w-3.5" /> Call
+                    </a>
+                  )}
+                  {!inviteResult.emailSent && inviteResult.mailtoUrl && (
                     <a
                       href={inviteResult.mailtoUrl}
                       className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-teal-700 px-3 font-bold text-white hover:bg-teal-800"
@@ -874,9 +951,45 @@ export function FamilyTab({
                 <span className="font-semibold">
                   ✓ Reunion reminder saved
                   {nudgeResult.telegramNotified
-                    ? ` & pinged ${nudgeResult.telegramNotified} Telegram member(s)!`
+                    ? ` & pinged ${nudgeResult.telegramNotified} Bot member(s)!`
                     : "!"}
                 </span>
+                {nudgeResult.whatsappUrl && (
+                  <a
+                    href={nudgeResult.whatsappUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 font-bold text-white hover:bg-emerald-700"
+                  >
+                    <MessageCircle className="h-3 w-3" /> Send WhatsApp
+                  </a>
+                )}
+                {nudgeResult.telegramShareUrl && (
+                  <a
+                    href={nudgeResult.telegramShareUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 font-bold text-white hover:bg-sky-700"
+                  >
+                    <Send className="h-3 w-3" /> Telegram Bot
+                  </a>
+                )}
+                {nudgeResult.smsUrl && (
+                  <a
+                    href={nudgeResult.smsUrl}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 font-bold hover:bg-slate-100"
+                  >
+                    SMS
+                  </a>
+                )}
+                {nudgeResult.telUrl && (
+                  <a
+                    href={nudgeResult.telUrl}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 font-bold hover:bg-slate-100"
+                  >
+                    <PhoneCall className="h-3 w-3" /> Call
+                  </a>
+                )}
                 {nudgeResult.mailtoUrl && (
                   <a
                     href={nudgeResult.mailtoUrl}
@@ -995,6 +1108,146 @@ export function FamilyTab({
               ))}
             </div>
           )}
+        </section>
+      )}
+
+      {/* Daily Shared Topic, Joke & Family Brain Booster Competition */}
+      {selectedMember && dailyConnect && (
+        <section className="rounded-3xl border border-indigo-200 bg-gradient-to-br from-indigo-50/60 via-white to-sky-50/50 p-6 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Brain className="h-5 w-5 text-indigo-700" />
+                <h3 className="text-lg font-bold text-slate-900">
+                  Daily Brain Booster, Joke &amp; Shared Family Topic
+                </h3>
+              </div>
+              <p className="mt-1 text-sm text-slate-600">
+                Same daily tidbit, smile, and brain quiz seen on both Telegram Bot &amp; CareCircle — react and compete together!
+              </p>
+            </div>
+            {dailyConnect.leaderboard.length > 0 && (
+              <div className="inline-flex items-center gap-2 rounded-2xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-extrabold text-amber-950">
+                <Trophy className="h-4 w-4 text-amber-600" />
+                {dailyConnect.leaderboard
+                  .slice(0, 3)
+                  .map((r, i) => `${i === 0 ? "🥇" : "🏅"} ${r.name}: ${r.points} pts`)
+                  .join(" • ")}
+              </div>
+            )}
+          </div>
+
+          <div className="mt-4 grid gap-4 md:grid-cols-2">
+            {/* Shared Positive World Tidbit */}
+            <div className="rounded-2xl border border-indigo-100 bg-white p-4">
+              <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-indigo-800">
+                <Newspaper className="h-4 w-4" /> Today&apos;s Common Topic • {dailyConnect.tidbit.topic}
+              </p>
+              <p className="mt-1.5 text-sm font-bold text-slate-900">
+                {language === "en" ? dailyConnect.tidbit.title_en : dailyConnect.tidbit.title_hi}
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-700">
+                {language === "en" ? dailyConnect.tidbit.summary_en : dailyConnect.tidbit.summary_hi}
+              </p>
+              {onReactDailyConnect && (
+                <div className="mt-3 flex gap-1.5">
+                  <input
+                    type="text"
+                    value={tidbitNote}
+                    onChange={(e) => setTidbitNote(e.target.value)}
+                    placeholder="Share your thought on this topic..."
+                    className="min-w-0 flex-1 rounded-xl border border-slate-300 px-2.5 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={!tidbitNote.trim()}
+                    onClick={async () => {
+                      await onReactDailyConnect(selectedMember.care_profile_id, "tidbit", tidbitNote.trim());
+                      setTidbitNote("");
+                    }}
+                    className="rounded-xl bg-indigo-700 px-3 text-xs font-bold text-white disabled:opacity-40"
+                  >
+                    Talk
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Daily Family Joke */}
+            <div className="rounded-2xl border border-amber-100 bg-white p-4">
+              <p className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-800">
+                <Smile className="h-4 w-4" /> Daily Smile • हँसी का डोज़
+              </p>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-800 sm:text-sm">
+                {language === "en" ? dailyConnect.joke.joke_en : dailyConnect.joke.joke_hi}
+              </p>
+              {onReactDailyConnect && (
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void onReactDailyConnect(selectedMember.care_profile_id, "joke", "😂 Loved this joke!")}
+                    className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-bold text-amber-950 hover:bg-amber-100"
+                  >
+                    😂 मज़ेदार! (Haha!)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onReactDailyConnect(selectedMember.care_profile_id, "tidbit", "☕ Let's talk about this tonight!")}
+                    className="rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-bold text-indigo-900 hover:bg-indigo-100"
+                  >
+                    ☕ Talk tonight!
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {dailyConnect.reactions.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {dailyConnect.reactions.slice(-5).map((r) => (
+                <span key={r.id} className="rounded-xl border border-indigo-100 bg-white px-2.5 py-1 text-xs text-slate-700">
+                  <strong>{r.author_name}:</strong> {r.note}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* 3-Puzzle Daily Brain Game */}
+          <div className="mt-4 grid gap-3 md:grid-cols-3">
+            {dailyConnect.puzzles.map((p) => (
+              <div key={p.id} className="rounded-2xl border border-indigo-100 bg-white p-3.5">
+                <p className="text-xs font-bold text-slate-900">
+                  {language === "en" ? p.question_en : p.question_hi}
+                </p>
+                <div className="mt-2.5 flex flex-col gap-1.5">
+                  {p.options.map((opt, idx) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={async () => {
+                        if (!onAnswerBrainPuzzle) return;
+                        const res = await onAnswerBrainPuzzle(selectedMember.care_profile_id, p.id, idx);
+                        if (res) {
+                          setQuizFeedback((prev) => ({
+                            ...prev,
+                            [p.id]: res.correct
+                              ? `✓ Correct! +${res.awarded_points} pts (Total: ${res.total_points})`
+                              : `Good try! Total: ${res.total_points} pts`,
+                          }));
+                        }
+                      }}
+                      className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-left text-xs font-semibold text-slate-800 hover:border-indigo-400 hover:bg-indigo-50"
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                </div>
+                {quizFeedback[p.id] && (
+                  <p className="mt-2 text-[11px] font-bold text-teal-800">{quizFeedback[p.id]}</p>
+                )}
+              </div>
+            ))}
+          </div>
         </section>
       )}
 

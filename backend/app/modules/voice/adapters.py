@@ -465,12 +465,29 @@ async def parse_voice_intent(transcript: str, settings: Settings) -> ParsedVoice
         return deterministic
 
 
+def _slot_to_hi(slot: str) -> str:
+    return {"morning": "सुबह", "afternoon": "दोपहर", "night": "रात", "sos": "ज़रूरत पर"}.get(
+        slot.lower(), slot
+    )
+
+
+def _timing_to_hi(timing: str) -> str:
+    lower = timing.lower()
+    if "before" in lower or "empty" in lower:
+        return "खाने से पहले (खाली पेट)"
+    if "bedtime" in lower:
+        return "रात को सोने से पहले"
+    if "after" in lower:
+        return "खाने के बाद"
+    return timing
+
+
 def build_deterministic_qa_reply(
     transcript: str,
     intent: str,
     patient_context: dict[str, object],
 ) -> tuple[str, str]:
-    """Build grounded bilingual answer from patient's live profile, schedule, and allergies."""
+    """Build grounded bilingual answer (English + pure Devanagari Hindi) from patient context."""
     name = str(patient_context.get("display_name") or "Patient")
     pending = list(patient_context.get("pending_doses") or [])
     confirmed = list(patient_context.get("confirmed_doses") or [])
@@ -485,43 +502,41 @@ def build_deterministic_qa_reply(
             for d in pending
             if any(k in str(d.get("timing_instruction", "")).lower() for k in ("before", "empty", "khali"))
         ]
-        after_food = [
-            d
-            for d in pending
-            if d not in before_food
-        ]
+        after_food = [d for d in pending if d not in before_food]
         if before_food:
-            names = ", ".join(f"{d['brand_name']} ({d['slot_label']})" for d in before_food)
+            names_en = ", ".join(f"{d['brand_name']} ({d['slot_label']})" for d in before_food)
+            names_hi = ", ".join(f"{d['brand_name']} ({_slot_to_hi(str(d['slot_label']))})" for d in before_food)
             after_note_en = (
                 f" Then take {', '.join(str(d['brand_name']) for d in after_food)} after eating."
                 if after_food
                 else ""
             )
             after_note_hi = (
-                f" Khane ke baad {', '.join(str(d['brand_name']) for d in after_food)} leni hai."
+                f" खाने के बाद {', '.join(str(d['brand_name']) for d in after_food)} लेनी है।"
                 if after_food
                 else ""
             )
             return (
-                f"{name}, wait before eating: take {names} on an empty stomach / before food first, then eat after 20–30 minutes.{after_note_en}",
-                f"{name} ji, khana khane se pehle {names} (khali pet / before food) le lein, phir 20–30 minute baad khana khayein.{after_note_hi}",
+                f"{name}, wait before eating: take {names_en} on an empty stomach / before food first, then eat after 20–30 minutes.{after_note_en}",
+                f"{name} जी, खाना खाने से पहले {names_hi} (खाली पेट) ले लें, फिर 20–30 मिनट बाद खाना खाएँ।{after_note_hi}",
             )
         if after_food:
-            names = ", ".join(f"{d['brand_name']} ({d['timing_instruction']})" for d in after_food)
+            names_en = ", ".join(f"{d['brand_name']} ({d['timing_instruction']})" for d in after_food)
+            names_hi = ", ".join(f"{d['brand_name']} ({_timing_to_hi(str(d['timing_instruction']))})" for d in after_food)
             return (
-                f"Yes {name}, you can eat now! Your pending medicines ({names}) are scheduled after food.",
-                f"Haan {name} ji, abhi khana kha sakte hain! Aapki bachi dawaiyan ({names}) khane ke baad leni hain.",
+                f"Yes {name}, you can eat now! Your pending medicines ({names_en}) are scheduled after food.",
+                f"हाँ {name} जी, अभी खाना खा सकते हैं! आपकी बाक़ी दवाइयाँ ({names_hi}) हैं।",
             )
         return (
             f"Yes {name}, you have no pending pre-meal doses right now—go ahead and have your meal.",
-            f"Haan {name} ji, abhi khane se pehle wali koi dawai baaki nahi hai—aap aaram se khana kha sakte hain.",
+            f"हाँ {name} जी, अभी खाने से पहले वाली कोई दवाई बाक़ी नहीं है — आप आराम से खाना खा सकते हैं।",
         )
 
     if intent == "ask_schedule":
         if not pending and not confirmed and not regimens:
             return (
-                f"{name}, you have no active medicines scheduled today. Add or verify a prescription in the Meds tab.",
-                f"{name} ji, aaj ke liye koi active dawai schedule nahi hai. Meds tab mein prescription add ya verify karein.",
+                f"{name}, you have no active medicines scheduled today. Add or verify a prescription in the Rx Upload tab.",
+                f"{name} जी, आज के लिए कोई सक्रिय दवाई शेड्यूल नहीं है। कृपया पहले अपनी पर्ची या दवाई जोड़ें।",
             )
         pending_text_en = (
             "; ".join(
@@ -533,70 +548,73 @@ def build_deterministic_qa_reply(
         )
         pending_text_hi = (
             "; ".join(
-                f"{d['brand_name']} ({d['slot_label']} {d['scheduled_time_label']}, {d['timing_instruction']})"
+                f"{d['brand_name']} ({_slot_to_hi(str(d['slot_label']))} {d['scheduled_time_label']}, {_timing_to_hi(str(d['timing_instruction']))})"
                 for d in pending
             )
             if pending
-            else "Aaj ki sabhi dawaiyan ho chuki hain"
+            else "आज की सभी दवाइयाँ हो चुकी हैं"
         )
-        done_note = f" Already taken: {', '.join(str(d['brand_name']) for d in confirmed)}." if confirmed else ""
+        done_en = f" Already taken: {', '.join(str(d['brand_name']) for d in confirmed)}." if confirmed else ""
+        done_hi = f" पहले ली जा चुकी: {', '.join(str(d['brand_name']) for d in confirmed)}।" if confirmed else ""
         low_stock = [
             f"{r['brand_name']} ({r['remaining_units']} left)"
             for r in regimens
             if isinstance(r.get("remaining_units"), int) and int(r["remaining_units"]) <= 3
         ]
         refill_en = f" Low stock refill needed: {', '.join(low_stock)}." if low_stock else ""
-        refill_hi = f" Refill dhyan rakhein: {', '.join(low_stock)}." if low_stock else ""
+        refill_hi = f" रिफ़िल का ध्यान रखें: {', '.join(low_stock)}।" if low_stock else ""
         return (
-            f"{name}'s medicines due today: {pending_text_en}.{done_note}{refill_en}",
-            f"{name} ji, aaj leni wali dawaiyan: {pending_text_hi}.{done_note}{refill_hi}",
+            f"{name}'s medicines due today: {pending_text_en}.{done_en}{refill_en}",
+            f"{name} जी, आज लेने वाली दवाइयाँ: {pending_text_hi}।{done_hi}{refill_hi}",
         )
 
     if intent == "ask_profile_health":
-        cond_str = ", ".join(str(c) for c in conditions) if conditions else "None recorded"
-        allergy_str = ", ".join(str(a) for a in allergies) if allergies else "None recorded"
+        cond_en = ", ".join(str(c) for c in conditions) if conditions else "None recorded"
+        cond_hi = ", ".join(str(c) for c in conditions) if conditions else "कोई दर्ज नहीं"
+        allergy_en = ", ".join(str(a) for a in allergies) if allergies else "None recorded"
+        allergy_hi = ", ".join(str(a) for a in allergies) if allergies else "कोई दर्ज नहीं"
         ec = str(patient_context.get("emergency_contact") or "112")
         return (
-            f"{name}'s profile — Conditions: {cond_str}. Allergies (avoid strictly): {allergy_str}. Emergency contact: {ec}.",
-            f"{name} ji ki profile — Bimariyan: {cond_str}. Allergies (bilkul na lein): {allergy_str}. Emergency contact: {ec}.",
+            f"{name}'s profile — Conditions: {cond_en}. Allergies (avoid strictly): {allergy_en}. Emergency contact: {ec}.",
+            f"{name} जी की जानकारी — समस्याएँ: {cond_hi}। एलर्जी (बिल्कुल न लें): {allergy_hi}। आपातकालीन नंबर: {ec}।",
         )
 
-    # General health / medicine wellness Q&A grounded in patient conditions
     if any(k in lowered for k in ("chai", "coffee", "tea", "milk", "doodh")):
         has_thyroid = any("thyro" in str(r.get("brand_name", "")).lower() for r in regimens)
         if has_thyroid:
             return (
                 "Keep at least 45–60 minutes between Thyronorm and tea/coffee/milk so absorption stays effective.",
-                "Thyronorm lene ke kam se kam 45–60 minute baad hi chai, coffee ya doodh piyein taaki dawai poora asar kare.",
+                "थायरोनॉर्म लेने के कम से कम 45–60 मिनट बाद ही चाय, कॉफ़ी या दूध पिएँ ताकि दवाई पूरा असर करे।",
             )
         return (
             "Take tablets with plain water rather than tea or coffee, and wait 20–30 minutes before chai if advised after/before food.",
-            "Goli hamesha saade paani ke saath lein, chai ya coffee ke saath nahi.",
+            "गोली हमेशा सादे पानी के साथ लें, चाय या कॉफ़ी के साथ नहीं।",
         )
 
     if any(k in lowered for k in ("acidity", "gas", "heartburn", "jalan", "एसिडिटी", "गैस")):
         return (
             "For mild acidity, drink lukewarm water, avoid lying down for 30 minutes after meals, and check if your doctor prescribed an antacid/PPI before food.",
-            "Halki acidity ke liye gunguna paani piyein, khane ke turant baad na letein. Agar jalan zyada ho toh doctor se poochein.",
+            "हल्की एसिडिटी के लिए गुनगुना पानी पिएँ और खाने के तुरंत बाद न लेटें। जलन ज़्यादा हो तो डॉक्टर से पूछें।",
         )
 
     if any(k in lowered for k in ("neend", "sleep", "insomnia", "sone", "नींद")):
         return (
             "Keep a consistent bedtime, avoid tea/coffee or screens 1 hour before sleep, and never take sleeping pills without consulting your doctor.",
-            "Sone se 1 ghante pehle chai aur mobile band karein aur samay par letein. Doctor ki salah ke bina neend ki goli bilkul na lein.",
+            "सोने से 1 घंटे पहले चाय और मोबाइल बंद करें और समय पर लेटें। डॉक्टर की सलाह के बिना नींद की गोली बिल्कुल न लें।",
         )
 
     if any(k in lowered for k in ("sugar", "diabetes", "bp", "blood pressure")):
         cond_str = ", ".join(str(c) for c in conditions) or "chronic care"
         return (
             f"Based on your profile ({cond_str}), take scheduled doses on time with regular meals and hydration. Never adjust doses without consulting your doctor.",
-            f"Aapki profile ({cond_str}) ke hisaab se samay par dawai aur regular khana lein. Doctor ki salah ke bina dose na badlein.",
+            f"आपकी स्वास्थ्य जानकारी ({cond_str}) के अनुसार समय पर दवाई और नियमित भोजन लें। डॉक्टर के बिना खुराक न बदलें।",
         )
 
-    med_list = ", ".join(str(r["brand_name"]) for r in regimens[:4]) if regimens else "none verified yet"
+    med_list = ", ".join(str(r["brand_name"]) for r in regimens[:4]) if regimens else "कोई सक्रिय दवाई नहीं"
+    med_list_en = ", ".join(str(r["brand_name"]) for r in regimens[:4]) if regimens else "none verified yet"
     return (
-        f"I can help with your schedule ({med_list}), meal timing, allergies, or general wellness questions. For diagnosis or dose changes, always consult your doctor.",
-        f"Main aapki aaj ki dawai ({med_list}), khane ka samay, allergy, aur health sawalon mein madad kar sakta hoon. Dose badalne ke liye doctor se zaroor poochein.",
+        f"I can help with your schedule ({med_list_en}), meal timing, allergies, or general wellness questions. For diagnosis or dose changes, always consult your doctor.",
+        f"मैं आपकी आज की दवाई ({med_list}), खाने के समय, एलर्जी और सेहत के सवालों में मदद कर सकता हूँ। खुराक बदलने के लिए डॉक्टर से ज़रूर पूछें।",
     )
 
 
@@ -655,7 +673,7 @@ async def answer_patient_query(
         "You are CareRakho, a helpful Indian health assistant. "
         "Give brief, safe, practical wellness advice tailored to the patient's conditions and medicines. "
         "Never tell a patient to change or stop prescribed doses, and remind them to consult a doctor if symptoms persist. "
-        'Reply strictly as JSON with two keys: "reply_en" (1-2 clear English sentences) and "reply_hi" (1-2 simple Hinglish/Roman-Hindi sentences, e.g. "Halki acidity ke liye gunguna paani piyein aur doctor se salah lein.").'
+        'Reply strictly as JSON with two keys: "reply_en" (1-2 clear English sentences) and "reply_hi" (1-2 clear Hindi sentences written strictly in Devanagari script हिन्दी, NOT Roman/English letters).'
     )
     user_prompt = f"Patient: {json.dumps(compact_context)}\nQuestion: {json.dumps(transcript)}"
 

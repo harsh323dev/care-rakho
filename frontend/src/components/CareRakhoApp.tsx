@@ -37,6 +37,7 @@ import type {
   CaregiverGrant,
   ChannelEventItem,
   ChannelLinkItem,
+  DailyConnectBundle,
   FamilyMomentsResponse,
   FamilyOverviewResponse,
   OcrTrainingStats,
@@ -61,6 +62,7 @@ export function CareRakhoApp() {
   const [timeline, setTimeline] = useState<TimelineResponse | null>(null);
   const [ocrStats, setOcrStats] = useState<OcrTrainingStats | null>(null);
   const [momentsData, setMomentsData] = useState<FamilyMomentsResponse | null>(null);
+  const [dailyConnect, setDailyConnect] = useState<DailyConnectBundle | null>(null);
   const [lastVoiceReply, setLastVoiceReply] = useState<VoiceTurnResponse | null>(null);
   const [urgentModal, setUrgentModal] = useState<VoiceTurnResponse["urgent_guidance"]>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
@@ -165,7 +167,7 @@ export function CareRakhoApp() {
       setAuthReady(true);
       if (!actorId || !targetProfileId) return;
 
-      const [todayRes, rxRes, tlRes, chRes, linksRes, ocrRes, momentsRes] = await Promise.all([
+      const [todayRes, rxRes, tlRes, chRes, linksRes, ocrRes, momentsRes, connectRes] = await Promise.all([
         fetch(
           `/api/v1/profiles/${targetProfileId}/today?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
@@ -192,6 +194,10 @@ export function CareRakhoApp() {
         ),
         fetch(
           `/api/v1/family/profiles/${targetProfileId}/moments?actor_user_id=${encodeURIComponent(actorId)}`,
+          { cache: "no-store" }
+        ),
+        fetch(
+          `/api/v1/family/profiles/${targetProfileId}/daily-connect?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
         ),
       ]);
@@ -224,6 +230,7 @@ export function CareRakhoApp() {
       }
       if (ocrRes.ok) setOcrStats(await ocrRes.json());
       if (momentsRes.ok) setMomentsData(await momentsRes.json());
+      if (connectRes.ok) setDailyConnect(await connectRes.json());
 
       // First-time user (0 prescriptions) lands on Rx upload; returning users land on Daily Log & Helpline
       if (routeToDefaultTab || !initialRoutedRef.current) {
@@ -530,7 +537,16 @@ export function CareRakhoApp() {
     care_profile_id: string;
     reunion_schedule: string;
     custom_note: string;
-  }): Promise<{ ok: boolean; shareText?: string; mailtoUrl?: string; telegramNotified?: number }> {
+  }): Promise<{
+    ok: boolean;
+    shareText?: string;
+    mailtoUrl?: string;
+    whatsappUrl?: string;
+    telegramShareUrl?: string;
+    smsUrl?: string;
+    telUrl?: string;
+    telegramNotified?: number;
+  }> {
     if (!activeActorId) return { ok: false };
     const res = await fetch(`/api/v1/family/profiles/${payload.care_profile_id}/reunion-nudge`, {
       method: "POST",
@@ -548,6 +564,10 @@ export function CareRakhoApp() {
       ok: true,
       shareText: data.share_text || "",
       mailtoUrl: data.mailto_url || "",
+      whatsappUrl: data.whatsapp_url || "",
+      telegramShareUrl: data.telegram_share_url || "",
+      smsUrl: data.sms_url || "",
+      telUrl: data.tel_url || "",
       telegramNotified: Number(data.telegram_notified || 0),
     };
   }
@@ -679,6 +699,11 @@ export function CareRakhoApp() {
     emailSent?: boolean;
     mailtoUrl?: string;
     inviteText?: string;
+    whatsappUrl?: string;
+    telegramShareUrl?: string;
+    smsUrl?: string;
+    telUrl?: string;
+    botJoinLink?: string;
   }> {
     if (!activeActorId) return { ok: false, message: "No active user." };
     const res = await fetch("/api/v1/family/caregivers/invite", {
@@ -697,7 +722,47 @@ export function CareRakhoApp() {
       emailSent: Boolean(data.email_sent),
       mailtoUrl: data.mailto_url || "",
       inviteText: data.invite_text || "",
+      whatsappUrl: data.whatsapp_url || "",
+      telegramShareUrl: data.telegram_share_url || "",
+      smsUrl: data.sms_url || "",
+      telUrl: data.tel_url || "",
+      botJoinLink: data.bot_join_link || "",
     };
+  }
+
+  async function handleAnswerBrainPuzzle(
+    careProfileId: string,
+    puzzleId: string,
+    selectedIndex: number
+  ): Promise<{ correct: boolean; awarded_points: number; total_points: number } | null> {
+    if (!activeActorId) return null;
+    const res = await fetch(`/api/v1/family/profiles/${careProfileId}/daily-connect/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor_user_id: activeActorId,
+        puzzle_id: puzzleId,
+        selected_index: selectedIndex,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    await loadAll(actorSlugOrId, careProfileId);
+    return data;
+  }
+
+  async function handleReactDailyConnect(
+    careProfileId: string,
+    target: "tidbit" | "joke",
+    note: string
+  ): Promise<void> {
+    if (!activeActorId) return;
+    await fetch(`/api/v1/family/profiles/${careProfileId}/daily-connect/react`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor_user_id: activeActorId, target, note }),
+    });
+    await loadAll(actorSlugOrId, careProfileId);
   }
 
   async function handleSimulateChannelMessage(payload: {
@@ -1558,6 +1623,7 @@ export function CareRakhoApp() {
                 selectedProfileId={selectedProfileId}
                 timeline={timeline}
                 momentsData={momentsData}
+                dailyConnect={dailyConnect}
                 onSelectProfile={handleProfileSelect}
                 onAcknowledgeAlert={handleAcknowledgeAlert}
                 onAddMember={handleAddMember}
@@ -1568,6 +1634,8 @@ export function CareRakhoApp() {
                 onReactMoment={handleReactMoment}
                 onDeleteMoment={handleDeleteMoment}
                 onSendReunionNudge={handleSendReunionNudge}
+                onAnswerBrainPuzzle={handleAnswerBrainPuzzle}
+                onReactDailyConnect={handleReactDailyConnect}
               />
             )}
           </>

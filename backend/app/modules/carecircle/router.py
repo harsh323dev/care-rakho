@@ -28,7 +28,11 @@ from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.mailer import EmailDeliveryResult, send_caregiver_invite_email
-from app.core.telegram_client import send_telegram_message
+from app.core.telegram_client import (
+    ensure_telegram_bot_metadata,
+    get_effective_telegram_username,
+    send_telegram_message,
+)
 from app.db.models import (
     AppSetting,
     CareCircle,
@@ -44,6 +48,14 @@ from app.db.models import (
     UserCredential,
 )
 from app.modules.auth.router import verify_token
+from app.modules.carecircle.connect import (
+    build_multichannel_share_links,
+    deliver_message_via_bot_middleman,
+    digits_only,
+    get_daily_connect_bundle,
+    load_saved_caretakers,
+    save_caretaker_contact,
+)
 from app.modules.caresafe.rules import normalize_allergy_substance
 
 router = APIRouter(prefix="/api/v1/family", tags=["carecircle"])
@@ -73,11 +85,14 @@ class CreateFamilyMemberRequest(BaseModel):
 
 
 class InviteCaregiverRequest(BaseModel):
-    """Grant a registered user caregiver permissions on a patient-owned profile."""
+    """Grant a family/friend caretaker access via Phone/WhatsApp, Telegram @username, or Email."""
 
     actor_user_id: str
     care_profile_id: str
-    caregiver_identifier: str  # email or slug
+    caregiver_identifier: str  # email, phone number, @telegram, or slug
+    caregiver_name: str = ""
+    phone_number: str = ""
+    telegram_username: str = ""
     relationship_label: str = "Family Caregiver"
     can_view_adherence: bool = True
     can_receive_alerts: bool = True
@@ -250,7 +265,15 @@ async def get_family_overview(
                 "slug": profile.slug,
                 "display_name": profile.display_name,
                 "age": profile.age,
-                "relationship_label": "My Health" if is_owner else profile.relationship_label,
+                "relationship_label": (
+                    "My Health"
+                    if is_owner
+                    else (
+                        "Family Loved One"
+                        if profile.relationship_label.strip().lower() == "self"
+                        else profile.relationship_label
+                    )
+                ),
                 "is_owner": is_owner,
                 "consent_active": consent_active,
                 "conditions": profile.conditions_json,
@@ -446,7 +469,7 @@ async def invite_caregiver(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Grant caregiver permissions and email/Telegram-notify the invited family member."""
+    """Grant caregiver permissions and notify via Bot (Telegram/WhatsApp/SMS/Call) & Email."""
     profile = await db.get(CareProfile, payload.care_profile_id)
     if profile is None or profile.owner_user_id != payload.actor_user_id:
         raise HTTPException(status_code=403, detail="Only the profile owner can grant caregiver access.")
@@ -456,18 +479,41 @@ async def invite_caregiver(
     rel_label = payload.relationship_label.strip() or "Family Caregiver"
     app_url = settings.frontend_public_url.strip() or "https://care-rakho.vercel.app"
 
-    ident = payload.caregiver_identifier.strip().lower()
-    if not ident:
-        raise HTTPException(status_code=400, detail="Enter an email address or handle to invite.")
+    raw_ident = payload.caregiver_identifier.strip()
+    ident = raw_ident.lower()
+    phone_in = payload.phone_number.strip()
+    tg_in = payload.telegram_username.strip().lstrip("@").lower()
+    if not ident and not phone_in and not tg_in:
+        raise HTTPException(status_code=400, detail="Enter a phone/WhatsApp number, Telegram @username, or email.")
 
-    caregiver = await db.scalar(select(User).where(User.slug == ident))
-    target_email: str | None = None
-    if caregiver is None:
-        cred = await db.scalar(select(UserCredential).where(UserCredential.email == ident))
+    # Auto-detect email / Telegram / phone when passed in single caregiver_identifier field
+    inferred_email: str | None = ident if "@" in ident and "." in ident.split("@", 1)[-1] else None
+    if not phone_in and not inferred_email and digits_only(raw_ident) and len(digits_only(raw_ident)) >= 8 and not raw_ident.startswith("@"):
+        phone_in = raw_ident
+    if not tg_in and raw_ident.startswith("@"):
+        tg_in = raw_ident.lstrip("@").lower()
+
+    caregiver = await db.scalar(select(User).where(User.slug == ident)) if ident else None
+    target_email: str | None = inferred_email
+    if caregiver is None and target_email:
+        cred = await db.scalar(select(UserCredential).where(UserCredential.email == target_email))
         if cred is not None:
             caregiver = await db.get(User, cred.user_id)
-            target_email = cred.email
-    else:
+    elif caregiver is None and tg_in:
+        lk = await db.scalar(
+            select(ChannelLink).where(ChannelLink.channel == "telegram", ChannelLink.external_username == tg_in)
+        )
+        if lk is not None:
+            caregiver = await db.get(User, lk.user_id)
+    elif caregiver is None and phone_in:
+        tail = digits_only(phone_in)[-10:]
+        all_users = list((await db.scalars(select(User))).all())
+        for u in all_users:
+            if digits_only(u.phone_masked).endswith(tail) and tail:
+                caregiver = u
+                break
+
+    if caregiver is not None and not target_email:
         cred = await db.scalar(select(UserCredential).where(UserCredential.user_id == caregiver.id))
         if cred is not None:
             target_email = cred.email
@@ -475,15 +521,23 @@ async def invite_caregiver(
     if caregiver is not None and caregiver.id == profile.owner_user_id:
         raise HTTPException(status_code=400, detail="Owner already has full access to their own profile.")
 
-    if target_email is None and "@" in ident and "." in ident.split("@", 1)[-1]:
-        target_email = ident
+    if caregiver is None and target_email is None and not phone_in and not tg_in:
+        raise HTTPException(
+            status_code=404,
+            detail="Enter a valid phone/WhatsApp number (with digits), Telegram @username, or email address.",
+        )
 
-    if caregiver is None and target_email is None:
-        raise HTTPException(status_code=404, detail="No user found with that handle. Enter a valid email address.")
+    await save_caretaker_contact(
+        db,
+        profile.id,
+        name=payload.caregiver_name.strip() or (caregiver.display_name if caregiver else (raw_ident or phone_in or tg_in)),
+        relationship=rel_label,
+        phone_number=phone_in,
+        telegram_username=tg_in,
+        email=target_email or "",
+    )
 
     membership: CareCircleMembership | None = None
-    telegram_sent = False
-
     if caregiver is not None:
         existing = await db.scalar(
             select(CareCircleMembership).where(
@@ -520,24 +574,6 @@ async def invite_caregiver(
             db.add(membership)
             await db.flush()
 
-        tg_link = await db.scalar(
-            select(ChannelLink).where(
-                ChannelLink.user_id == caregiver.id,
-                ChannelLink.channel == "telegram",
-            )
-        )
-        if tg_link is not None:
-            tg_chat = tg_link.sender_handle.replace("tg:", "").strip()
-            if tg_chat.isdigit():
-                telegram_sent = await send_telegram_message(
-                    tg_chat,
-                    (
-                        f"💚 CareCircle Invite: {inviter_name} added you as {rel_label} "
-                        f"for {profile.display_name}. Open {app_url} to view updates."
-                    ),
-                    settings,
-                )
-
         await record_audit_log(
             db,
             actor_user_id=payload.actor_user_id,
@@ -547,9 +583,7 @@ async def invite_caregiver(
             resource_id=membership.id,
             details={"caregiver_user_id": caregiver.id},
         )
-    else:
-        # Store pending invite so signing up later with that Gmail/email unlocks CareCircle automatically
-        assert target_email is not None
+    elif target_email:
         setting_key = f"pending_invite:{target_email}"
         existing_setting = await db.get(AppSetting, setting_key)
         pending_items: list[dict[str, object]] = []
@@ -585,10 +619,28 @@ async def invite_caregiver(
             action="caregiver_invite_pending",
             resource_type="care_profile",
             resource_id=profile.id,
-            details={"email": target_email},
+            details={"email": target_email, "phone": phone_in, "telegram": tg_in},
         )
 
     await db.commit()
+
+    bot_username = await ensure_telegram_bot_metadata(settings, db=db)
+    if not bot_username:
+        bot_username = get_effective_telegram_username(settings)
+
+    invite_text = (
+        f"💚 CareRakho CareCircle Invite: {inviter_name} added you as {rel_label} for {profile.display_name}.\n"
+        f"🇮🇳 हिन्दी: {inviter_name} ने आपको {profile.display_name} के केयरटेकर ({rel_label}) के रूप में जोड़ा है — अलर्ट और परिवार से जुड़ने के लिए नीचे क्लिक करें।\n"
+        f"🇬🇧 English: Tap to receive medicine alerts, brain games & family updates on CareRakho: {app_url}"
+    )
+    bot_delivery = await deliver_message_via_bot_middleman(
+        db,
+        profile=profile,
+        text_msg=invite_text,
+        settings=settings,
+    )
+    telegram_sent = int(bot_delivery.get("telegram_sent") or 0) > 0
+    whatsapp_sent = int(bot_delivery.get("whatsapp_sent") or 0) > 0
 
     mail_res = (
         await send_caregiver_invite_email(
@@ -601,54 +653,40 @@ async def invite_caregiver(
             settings=settings,
         )
         if target_email
-        else EmailDeliveryResult(sent=False, provider="none", detail="No email address associated.")
+        else EmailDeliveryResult(sent=False, provider="bot_only", detail="Phone/Telegram caretaker saved.")
     )
 
-    invite_subject = f"CareRakho Invite: Help care for {profile.display_name}"
-    invite_text = (
-        f"Namaste! {inviter_name} invited you as {rel_label} on CareRakho for {profile.display_name}. "
-        f"Sign {'in' if caregiver else 'up'} with {target_email or ident} at {app_url}"
-    )
-    mailto_url = (
-        f"mailto:{quote(target_email)}?subject={quote(invite_subject)}&body={quote(invite_text)}"
-        if target_email
-        else ""
+    share_links = build_multichannel_share_links(
+        message_text=invite_text,
+        phone_number=phone_in,
+        email=target_email or "",
+        bot_username=bot_username,
+        join_slug=profile.slug,
+        subject=f"CareRakho Invite: Help care for {profile.display_name}",
     )
 
-    if mail_res.sent:
-        msg = (
-            f"Access granted and invitation email sent to {target_email}!"
-            if caregiver is not None
-            else f"Invitation email sent to {target_email}! Access will unlock as soon as they sign up."
-        )
-    elif telegram_sent:
-        msg = f"Access granted for {caregiver.display_name if caregiver else ident} and notified via Telegram."
-    elif mail_res.provider == "error" and "403" in mail_res.detail:
-        msg = (
-            f"{'Access granted' if caregiver else 'Invite saved'} for {target_email}, "
-            "but our email sender only allows verified domain recipients right now — tap 'Open Gmail / Mail' below to send it in 1 tap."
-        )
-    elif mail_res.provider == "not_configured":
-        msg = (
-            f"{'Access granted' if caregiver else 'Invite saved'} for {target_email or ident}. "
-            "Automatic email isn't configured on the server yet — tap 'Open Gmail / Mail' below to send the invite right now."
-        )
+    contact_display = caregiver.display_name if caregiver is not None else (payload.caregiver_name.strip() or target_email or phone_in or f"@{tg_in}")
+    if telegram_sent or whatsapp_sent:
+        msg = f"Caretaker {contact_display} added and notified directly via Bot!"
+    elif mail_res.sent:
+        msg = f"Caretaker {contact_display} added and notified via Email + 1-tap WhatsApp/Telegram links!"
     else:
         msg = (
-            f"{'Access granted' if caregiver else 'Invite saved'} for {target_email or ident}. "
-            "Could not auto-send email — tap 'Open Gmail / Mail' below to send it directly."
+            f"Caretaker {contact_display} saved! Tap 'Send via WhatsApp', 'Share in Telegram Bot', "
+            "or 'Send SMS / Call' below so CareRakho Bot connects both sides immediately."
         )
 
     return {
         "membership_id": membership.id if membership is not None else None,
-        "caregiver_name": caregiver.display_name if caregiver is not None else (target_email or ident),
+        "caregiver_name": contact_display,
         "status": "active" if caregiver is not None else "pending_signup",
         "email_sent": mail_res.sent,
-        "delivery_method": mail_res.provider,
+        "delivery_method": "bot" if (telegram_sent or whatsapp_sent) else mail_res.provider,
         "telegram_sent": telegram_sent,
+        "whatsapp_sent": whatsapp_sent,
         "message": msg,
         "invite_text": invite_text,
-        "mailto_url": mailto_url,
+        **share_links,
     }
 
 
@@ -971,7 +1009,7 @@ async def send_family_reunion_nudge(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Save friendly family reunion cadence & notify connected Telegram family/friends."""
+    """Save friendly family reunion cadence & notify via Bot Middleman (Telegram/WhatsApp/SMS/Call/Email)."""
     profile, actor = await _assert_circle_participant(db, payload.actor_user_id, care_profile_id)
     clean_schedule = payload.reunion_schedule.strip()[:80] or "Sundays 07:00 PM — Family Catch-Up Call"
 
@@ -982,46 +1020,196 @@ async def send_family_reunion_nudge(
         row.value = clean_schedule
         row.updated_at = datetime.now(UTC)
 
-    memberships = list(
-        (
-            await db.scalars(
-                select(CareCircleMembership).where(
-                    CareCircleMembership.care_profile_id == care_profile_id,
-                    CareCircleMembership.status == "active",
-                )
-            )
-        ).all()
-    )
-    target_users = {m.caregiver_user_id for m in memberships} | {profile.owner_user_id}
-    target_users.discard(actor.id)
-    telegram_sent = 0
-    note_line = f"\nNote: {payload.custom_note.strip()}" if payload.custom_note.strip() else ""
+    note_line = f"\n💬 {payload.custom_note.strip()}" if payload.custom_note.strip() else ""
     share_text = (
-        f"💛 Friendly CareRakho Family Reunion Reminder from {actor.display_name}!\n"
-        f"Let's stay close & talk ({clean_schedule}).{note_line}\n"
-        f"Share a quick story or 1-min song/video on CareCircle: {settings.frontend_public_url}"
+        f"💛 CareRakho Family Reunion Reminder — {actor.display_name}\n"
+        f"🇮🇳 हिन्दी: आइए सब जुड़े रहें ({clean_schedule})। CareCircle पर 1-मिनट वीडियो, गाना या कहानी साझा करें!{note_line}\n"
+        f"🇬🇧 English: Let's stay close ({clean_schedule}). Share a 1-min clip, play today's Brain Game & talk: {settings.frontend_public_url}/?tab=family"
     )
-
-    if target_users:
-        links = list(
-            (
-                await db.scalars(
-                    select(ChannelLink).where(
-                        ChannelLink.user_id.in_(target_users),
-                        ChannelLink.channel == "telegram",
-                    )
-                )
-            ).all()
-        )
-        for lk in links:
-            chat_id = lk.sender_handle.replace("tg:", "").strip()
-            if chat_id.isdigit() and await send_telegram_message(chat_id, share_text, settings):
-                telegram_sent += 1
-
+    bot_res = await deliver_message_via_bot_middleman(
+        db,
+        profile=profile,
+        text_msg=share_text,
+        settings=settings,
+    )
     await db.commit()
+
+    bot_username = get_effective_telegram_username(settings)
+    share_links = build_multichannel_share_links(
+        message_text=share_text,
+        phone_number=str(bot_res.get("primary_phone") or ""),
+        bot_username=bot_username,
+        join_slug=profile.slug,
+        subject="CareRakho Family Catch-Up Reminder",
+    )
     return {
         "reunion_schedule": clean_schedule,
-        "telegram_notified": telegram_sent,
+        "telegram_notified": int(bot_res.get("telegram_sent") or 0),
+        "whatsapp_notified": int(bot_res.get("whatsapp_sent") or 0),
         "share_text": share_text,
-        "mailto_url": f"mailto:?subject={quote('CareRakho Family Catch-Up Reminder')}&body={quote(share_text)}",
+        "mailto_url": share_links.get("mailto_url") or f"mailto:?subject={quote('CareRakho Family Catch-Up Reminder')}&body={quote(share_text)}",
+        **share_links,
     }
+
+
+class DailyConnectAnswerRequest(BaseModel):
+    actor_user_id: str
+    puzzle_id: str
+    selected_index: int
+
+
+class DailyConnectReactionRequest(BaseModel):
+    actor_user_id: str
+    target: str = "tidbit"  # tidbit | joke
+    note: str
+
+
+async def _load_connect_state(db: AsyncSession, care_profile_id: str, today_str: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    score_row = await db.get(AppSetting, f"brain_scores:{care_profile_id}")
+    react_row = await db.get(AppSetting, f"connect_reacts:{today_str}:{care_profile_id}")
+    scores: dict[str, object] = {}
+    reacts: list[dict[str, object]] = []
+    if score_row and score_row.value:
+        try:
+            loaded = json.loads(score_row.value)
+            if isinstance(loaded, dict):
+                scores = loaded
+        except Exception:
+            scores = {}
+    if react_row and react_row.value:
+        try:
+            loaded_r = json.loads(react_row.value)
+            if isinstance(loaded_r, list):
+                reacts = [x for x in loaded_r if isinstance(x, dict)]
+        except Exception:
+            reacts = []
+    return scores, reacts
+
+
+@router.get("/profiles/{care_profile_id}/daily-connect")
+async def get_daily_connect(
+    care_profile_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Return today's shared News Tidbit, Daily Joke, Brain Puzzles, Leaderboard & Reactions."""
+    await _assert_circle_participant(db, actor_user_id, care_profile_id)
+    bundle = get_daily_connect_bundle()
+    today_str = str(bundle["date"])
+    scores_map, reacts = await _load_connect_state(db, care_profile_id, today_str)
+
+    leaderboard = sorted(
+        (
+            {
+                "user_id": uid,
+                "name": str(info.get("name") or "Member"),
+                "points": int(info.get("points") or 0),
+                "answered_today": list(info.get("answered_dates", {}).get(today_str, [])),
+            }
+            for uid, info in scores_map.items()
+            if isinstance(info, dict)
+        ),
+        key=lambda row: -int(row["points"]),
+    )
+    saved_caretakers = await load_saved_caretakers(db, care_profile_id)
+    return {
+        **bundle,
+        "leaderboard": leaderboard,
+        "reactions": reacts,
+        "saved_caretakers": saved_caretakers,
+    }
+
+
+@router.post("/profiles/{care_profile_id}/daily-connect/answer")
+async def answer_daily_brain_puzzle(
+    care_profile_id: str,
+    payload: DailyConnectAnswerRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Score a Daily Brain Booster puzzle and update healthy family competition leaderboard."""
+    profile, actor = await _assert_circle_participant(db, payload.actor_user_id, care_profile_id)
+    bundle = get_daily_connect_bundle()
+    today_str = str(bundle["date"])
+    puzzle = next((p for p in bundle["puzzles"] if p["id"] == payload.puzzle_id), None)
+    if puzzle is None:
+        raise HTTPException(status_code=404, detail="Puzzle not found for today.")
+
+    is_correct = int(payload.selected_index) == int(puzzle["correct_index"])
+    scores_map, _ = await _load_connect_state(db, care_profile_id, today_str)
+    entry = dict(scores_map.get(actor.id) or {"name": actor.display_name, "points": 0, "answered_dates": {}})
+    entry["name"] = actor.display_name
+    answered_dates = dict(entry.get("answered_dates") or {})
+    done_today = list(answered_dates.get(today_str) or [])
+
+    awarded = 0
+    if payload.puzzle_id not in done_today:
+        done_today.append(payload.puzzle_id)
+        answered_dates[today_str] = done_today
+        entry["answered_dates"] = answered_dates
+        if is_correct:
+            awarded = 10
+            entry["points"] = int(entry.get("points") or 0) + awarded
+    scores_map[actor.id] = entry
+
+    encoded = json.dumps(scores_map)
+    row = await db.get(AppSetting, f"brain_scores:{care_profile_id}")
+    if row is None:
+        db.add(AppSetting(key=f"brain_scores:{care_profile_id}", value=encoded, updated_at=datetime.now(UTC)))
+    else:
+        row.value = encoded
+        row.updated_at = datetime.now(UTC)
+    await db.commit()
+
+    if awarded > 0:
+        await deliver_message_via_bot_middleman(
+            db,
+            profile=profile,
+            text_msg=(
+                f"🏆 CareRakho Brain Game Update: {actor.display_name} earned +{awarded} pts (Total: {entry['points']} pts)!\n"
+                f"Play today's puzzle on CareCircle to stay close & keep the streak alive: {settings.frontend_public_url}/?tab=family"
+            ),
+            settings=settings,
+        )
+
+    return {
+        "correct": is_correct,
+        "awarded_points": awarded,
+        "total_points": entry["points"],
+        "correct_index": puzzle["correct_index"],
+    }
+
+
+@router.post("/profiles/{care_profile_id}/daily-connect/react")
+async def react_daily_connect(
+    care_profile_id: str,
+    payload: DailyConnectReactionRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Post a family reaction/comment on today's shared News Tidbit or Daily Joke."""
+    _, actor = await _assert_circle_participant(db, payload.actor_user_id, care_profile_id)
+    today_str = date.today().isoformat()
+    _, reacts = await _load_connect_state(db, care_profile_id, today_str)
+    clean_note = payload.note.strip()[:240]
+    if not clean_note:
+        raise HTTPException(status_code=400, detail="Reaction message cannot be empty.")
+
+    reacts.append(
+        {
+            "id": str(uuid4())[:8],
+            "author_name": actor.display_name,
+            "target": payload.target,
+            "note": clean_note,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    encoded = json.dumps(reacts)
+    key = f"connect_reacts:{today_str}:{care_profile_id}"
+    row = await db.get(AppSetting, key)
+    if row is None:
+        db.add(AppSetting(key=key, value=encoded, updated_at=datetime.now(UTC)))
+    else:
+        row.value = encoded
+        row.updated_at = datetime.now(UTC)
+    await db.commit()
+    return {"reactions": reacts}

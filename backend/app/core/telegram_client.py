@@ -14,14 +14,26 @@ _RUNTIME_TELEGRAM_TOKEN: str = ""
 _RUNTIME_TELEGRAM_USERNAME: str = ""
 _COMMANDS_CONFIGURED: bool = False
 
-CARERAKHO_REPLY_KEYBOARD: dict[str, object] = {
+CARERAKHO_ONBOARDING_KEYBOARD: dict[str, object] = {
     "keyboard": [
-        [{"text": "✅ Haan, Dawai Le Li"}, {"text": "💊 Aaj Kaunsi Dawai?"}],
-        [{"text": "💛 Aaj Ki Baat / Story"}, {"text": "🍲 Abhi Khana Khalu?"}],
-        [{"text": "📞 Care Call"}, {"text": "🔑 LOGIN (Website)"}],
+        [{"text": "📝 1. मेरा विवरण (Details)"}, {"text": "👨‍👩‍👧 2. केयरटेकर जोड़ें (Caretaker)"}],
+        [{"text": "💊 3. दवाई / पर्चा जोड़ें (Add Rx)"}, {"text": "📊 सेटअप स्थिति (Status)"}],
+        [{"text": "🔑 वेबसाइट लॉगिन (Website)"}],
     ],
     "resize_keyboard": True,
 }
+
+CARERAKHO_FULL_KEYBOARD: dict[str, object] = {
+    "keyboard": [
+        [{"text": "✅ दवाई ले ली (Taken)"}, {"text": "💊 आज कौन सी दवाई?"}],
+        [{"text": "🍲 खाना खा लूँ?"}, {"text": "💛 आज की बात / Story"}],
+        [{"text": "🧠 ब्रेन गेम • जोक्स • समाचार"}, {"text": "👨‍👩‍👧 केयरटेकर & रीयूनियन"}],
+        [{"text": "📞 केयर कॉल / SOS"}, {"text": "➕ और दवाई / केयरटेकर"}],
+    ],
+    "resize_keyboard": True,
+}
+
+CARERAKHO_REPLY_KEYBOARD = CARERAKHO_FULL_KEYBOARD
 
 
 def remember_telegram_token(token: str | None) -> None:
@@ -133,12 +145,14 @@ async def ensure_telegram_bot_metadata(
                     f"https://api.telegram.org/bot{token}/setMyCommands",
                     json={
                         "commands": [
-                            {"command": "start", "description": "Start CareRakho Bot"},
-                            {"command": "login", "description": "Get 6-digit Web Login PIN"},
-                            {"command": "meds", "description": "Check today's medicines"},
-                            {"command": "name", "description": "Set your first name (/name Harsh)"},
-                            {"command": "unlink", "description": "Unlink Telegram from current profile"},
-                            {"command": "help", "description": "Bot guide & quick commands"},
+                            {"command": "start", "description": "शुरू करें / Start CareRakho Bot"},
+                            {"command": "setup", "description": "सेटअप पूरा करें / Check 3-Step Setup"},
+                            {"command": "meds", "description": "आज की दवाई देखें / Check Medicines"},
+                            {"command": "caretaker", "description": "केयरटेकर जोड़ें / Add Caretaker"},
+                            {"command": "story", "description": "परिवार कहानी व वीडियो / Family Story"},
+                            {"command": "game", "description": "दिमागी खेल, जोक और समाचार / Brain Game"},
+                            {"command": "login", "description": "वेबसाइट पिन / Get 6-digit Web PIN"},
+                            {"command": "unlink", "description": "प्रोफ़ाइल अलग करें / Unlink Telegram"},
                         ]
                     },
                 )
