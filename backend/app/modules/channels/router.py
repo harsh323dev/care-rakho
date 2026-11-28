@@ -364,23 +364,23 @@ async def _resolve_channel_user_and_profile(
             return first_prof, first_prof.owner_user_id, False
 
     # 3. Auto-onboard new user directly from WhatsApp or Telegram with guaranteed-unique slug
-    slug = f"{clean_channel}-{clean_slug_suffix or 'user'}-{secrets.token_hex(3)}"
+    slug = f"{clean_channel}-{clean_slug_suffix or 'user'}-{secrets.token_hex(3)}"[:58]
     friendly_name = (display_hint or "").strip() or "CareRakho Friend"
     new_user = User(
         slug=slug,
         display_name=friendly_name[:120],
         preferred_language="hinglish",
-        phone_masked=clean_handle,
+        phone_masked=clean_handle[:160],
     )
     db.add(new_user)
     await db.flush()
 
-    circle = CareCircle(name=f"{new_user.display_name}'s CareCircle")
+    circle = CareCircle(name=f"{new_user.display_name[:105]}'s CareCircle")
     db.add(circle)
     await db.flush()
 
     new_prof = CareProfile(
-        slug=f"{slug}-self",
+        slug=f"{slug}-self"[:64],
         owner_user_id=new_user.id,
         display_name=new_user.display_name,
         age=65,
@@ -396,9 +396,11 @@ async def _resolve_channel_user_and_profile(
             user_id=new_user.id,
             care_profile_id=new_prof.id,
             channel=clean_channel,
-            sender_handle=clean_handle,
-            external_username=clean_username,
-            display_label=f"@{clean_username} ({clean_handle})" if clean_username else clean_handle,
+            sender_handle=clean_handle[:120],
+            external_username=clean_username[:120] if clean_username else None,
+            display_label=(
+                f"@{clean_username} ({clean_handle})" if clean_username else clean_handle
+            )[:160],
         )
     )
     await db.flush()
@@ -1055,7 +1057,10 @@ async def telegram_webhook(
 ) -> dict[str, object]:
     """Receive real Telegram Bot updates (text, voice notes, Rx photos) and reply via Bot API."""
     explicit_token = (bot_token or token or "").strip()
-    update = await request.json()
+    try:
+        update = await request.json()
+    except Exception:
+        return {"ok": True, "ignored": True}
     msg = update.get("message") or update.get("edited_message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     if chat_id is None:
@@ -1081,7 +1086,10 @@ async def telegram_webhook(
         return result
     except Exception as exc:
         logger.exception("Telegram webhook error for chat %s: %s", chat_id, exc)
-        await db.rollback()
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         await _send_telegram_reply(
             chat_id,
             "Namaste! 🙏 Abhi server par chhota technical error aaya hai. Kripya ek second baad dobara '/start' ya apna sawal bhejein.",

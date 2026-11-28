@@ -42,7 +42,7 @@ class User(Base):
     slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(120))
     preferred_language: Mapped[str] = mapped_column(String(16), default="hinglish")
-    phone_masked: Mapped[str] = mapped_column(String(32), default="+91-98XXXXXX00")
+    phone_masked: Mapped[str] = mapped_column(String(160), default="+91-98XXXXXX00")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     owned_profiles: Mapped[list["CareProfile"]] = relationship(back_populates="owner_user")

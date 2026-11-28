@@ -3,6 +3,7 @@
 from collections.abc import AsyncGenerator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -68,9 +69,14 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def init_db() -> None:
-    """Create database tables if they do not yet exist."""
+    """Create database tables if they do not yet exist and apply lightweight column widens."""
     # Import models so SQLAlchemy registers all metadata tables before create_all.
     import app.db.models  # noqa: F401
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            # Existing Neon deployments created users.phone_masked as VARCHAR(32); widen idempotently.
+            await conn.execute(
+                text("ALTER TABLE users ALTER COLUMN phone_masked TYPE VARCHAR(160)")
+            )

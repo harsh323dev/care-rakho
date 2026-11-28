@@ -147,11 +147,12 @@ async def register_user(
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
     slug = _slugify(payload.display_name)
+    clean_name = payload.display_name.strip()[:120]
     user = User(
-        slug=slug,
-        display_name=payload.display_name.strip(),
-        preferred_language=payload.preferred_language or "hinglish",
-        phone_masked=payload.phone_masked.strip() or clean_email,
+        slug=slug[:64],
+        display_name=clean_name,
+        preferred_language=(payload.preferred_language or "hinglish")[:16],
+        phone_masked=(payload.phone_masked.strip() or clean_email)[:160],
     )
     db.add(user)
     await db.flush()
@@ -159,24 +160,24 @@ async def register_user(
     salt = secrets.token_hex(16)
     cred = UserCredential(
         user_id=user.id,
-        email=clean_email,
+        email=clean_email[:160],
         salt=salt,
         password_hash=_hash_password(payload.password, salt),
     )
     db.add(cred)
 
-    circle = CareCircle(name=f"{user.display_name}'s CareCircle")
+    circle = CareCircle(name=f"{user.display_name[:105]}'s CareCircle")
     db.add(circle)
     await db.flush()
 
     profile = CareProfile(
-        slug=f"{slug}-self",
+        slug=f"{slug}-self"[:64],
         owner_user_id=user.id,
         display_name=user.display_name,
         age=max(1, min(120, payload.age)),
         relationship_label="Self",
         conditions_json=[c.strip() for c in payload.conditions if c.strip()],
-        emergency_contact=payload.emergency_contact.strip() or "112",
+        emergency_contact=(payload.emergency_contact.strip() or "112")[:64],
     )
     db.add(profile)
     await db.flush()

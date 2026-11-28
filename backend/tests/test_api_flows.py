@@ -1064,6 +1064,31 @@ async def test_official_pmbi_jan_aushadhi_catalog_lookup(api_client: AsyncClient
     assert any(item["code"] == 511 and item["mrp"] == 15.47 for item in body["results"])
 
 
+@pytest.mark.asyncio
+async def test_register_with_long_email_and_resilient_webhook(api_client: AsyncClient) -> None:
+    long_email = "qa.very.long.email.address.over.thirty.two.chars@example.com"
+    reg_res = await api_client.post(
+        "/api/v1/auth/register",
+        json={
+            "display_name": "Harsh Long Name Test User For CareCircle",
+            "email": long_email,
+            "password": "Password123!",
+        },
+    )
+    assert reg_res.status_code == 201
+    assert reg_res.json()["user"]["email"] == long_email
+
+    login_res = await api_client.post(
+        "/api/v1/auth/login",
+        json={"email": long_email, "password": "Password123!"},
+    )
+    assert login_res.status_code == 200
+
+    empty_wh = await api_client.post("/api/v1/channels/telegram/webhook", content=b"not-json")
+    assert empty_wh.status_code == 200
+    assert empty_wh.json()["ignored"] is True
+
+
 
 
 
