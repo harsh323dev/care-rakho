@@ -1,12 +1,25 @@
 """CareCircle multi-patient Family Circle dashboard and consent management routes."""
 
 import json
+import mimetypes
 import re
 from datetime import UTC, date, datetime
+from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +36,7 @@ from app.db.models import (
     CareProfile,
     ChannelLink,
     DoseEvent,
+    FamilyMoment,
     PatientAllergy,
     Prescription,
     SafetyAlert,
@@ -662,3 +676,352 @@ async def add_patient_allergy(
     db.add(allergy)
     await db.commit()
     return {"id": allergy.id, "substance_name": allergy.substance_name, "normalized_salt": allergy.normalized_salt}
+
+
+FAMILY_CONNECTION_PROMPTS = [
+    "Write a short childhood memory about your kids or share how your day went today.",
+    "Aaj ka din kaisa raha? Apne bachchon ya family ke liye ek chhoti khushi ya aashirvaad likhein.",
+    "Hum or record a 1-minute favorite old song, voice message, or short video to brighten the family's day.",
+    "Missing someone today? Send a warm 1-minute reunion story or plan Sunday chai/video time together!",
+]
+
+
+class MomentReactionRequest(BaseModel):
+    """Add a warm family reply or reaction to a FamilyMoment."""
+
+    actor_user_id: str
+    message: str
+
+
+class ReunionNudgeRequest(BaseModel):
+    """Save a friendly family reunion reminder and ping connected family members."""
+
+    actor_user_id: str
+    reunion_schedule: str = "Every Sunday 07:00 PM — Family Video / Chai Time"
+    custom_note: str = ""
+
+
+async def _assert_circle_participant(
+    db: AsyncSession, actor_user_id: str, care_profile_id: str
+) -> tuple[CareProfile, User]:
+    """Allow profile owner OR any active CareCircle family/friend member to view or react to moments."""
+    profile = await db.get(CareProfile, care_profile_id)
+    actor = await db.get(User, actor_user_id)
+    if profile is None or actor is None:
+        raise HTTPException(status_code=404, detail="Care profile or user not found.")
+
+    if profile.owner_user_id != actor_user_id:
+        membership = await db.scalar(
+            select(CareCircleMembership).where(
+                CareCircleMembership.care_profile_id == care_profile_id,
+                CareCircleMembership.caregiver_user_id == actor_user_id,
+                CareCircleMembership.status == "active",
+            )
+        )
+        if membership is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the profile owner or active CareCircle family members can view this feed.",
+            )
+    return profile, actor
+
+
+def _serialize_moment(m: FamilyMoment) -> dict[str, object]:
+    return {
+        "id": m.id,
+        "care_profile_id": m.care_profile_id,
+        "author_user_id": m.author_user_id,
+        "author_name": m.author_name,
+        "prompt_text": m.prompt_text,
+        "mood": m.mood,
+        "story_text": m.story_text,
+        "song_or_memory_title": m.song_or_memory_title,
+        "media_kind": m.media_kind,
+        "media_filename": m.media_filename,
+        "has_media": bool(m.media_kind != "none" and m.media_path),
+        "reunion_schedule": m.reunion_schedule,
+        "reactions": list(m.reactions_json or []),
+        "created_at": m.created_at.isoformat(),
+    }
+
+
+@router.get("/profiles/{care_profile_id}/moments")
+async def list_family_moments(
+    care_profile_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """List shared family stories, songs, 1-min videos & active reunion reminder for a CareCircle."""
+    await _assert_circle_participant(db, actor_user_id, care_profile_id)
+    rows = list(
+        (
+            await db.scalars(
+                select(FamilyMoment)
+                .where(FamilyMoment.care_profile_id == care_profile_id)
+                .order_by(FamilyMoment.created_at.desc())
+            )
+        ).all()
+    )
+    reunion_row = await db.get(AppSetting, f"reunion_reminder:{care_profile_id}")
+    return {
+        "care_profile_id": care_profile_id,
+        "prompts": FAMILY_CONNECTION_PROMPTS,
+        "reunion_schedule": reunion_row.value if reunion_row and reunion_row.value else "Sundays 07:00 PM — Family Catch-Up Call",
+        "moments": [_serialize_moment(m) for m in rows],
+    }
+
+
+@router.post("/profiles/{care_profile_id}/moments", status_code=status.HTTP_201_CREATED)
+async def create_family_moment(
+    care_profile_id: str,
+    actor_user_id: str = Form(...),
+    mood: str = Form("happy"),
+    prompt_text: str = Form(""),
+    story_text: str = Form(""),
+    song_or_memory_title: str = Form(""),
+    reunion_schedule: str = Form(""),
+    media_file: UploadFile | None = File(default=None),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Save a parent/family story, day update, or 1-min song/video clip and notify CareCircle."""
+    profile, actor = await _assert_circle_participant(db, actor_user_id, care_profile_id)
+    clean_story = story_text.strip()
+    clean_song = song_or_memory_title.strip()[:160]
+    clean_mood = mood.strip().lower() if mood.strip().lower() in {"happy", "grateful", "missing_family", "calm"} else "happy"
+
+    media_kind = "none"
+    media_filename = ""
+    media_path = ""
+    if media_file is not None and media_file.filename:
+        raw_bytes = await media_file.read()
+        if len(raw_bytes) > 15 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Clip is over 15 MB. Keep audio/video moments around 1 minute so family can stream smoothly.",
+            )
+        if raw_bytes:
+            safe_name = Path(media_file.filename).name
+            ctype = (media_file.content_type or "").lower()
+            if ctype.startswith("audio/") or safe_name.lower().endswith((".mp3", ".wav", ".ogg", ".m4a")):
+                media_kind = "audio"
+            elif ctype.startswith("video/") or safe_name.lower().endswith((".mp4", ".webm", ".mov", ".m4v")):
+                media_kind = "video"
+            else:
+                media_kind = "audio"
+            target = settings.upload_path() / f"moment_{uuid4().hex[:10]}_{safe_name}"
+            target.write_bytes(raw_bytes)
+            media_filename = safe_name[:255]
+            media_path = str(target)[:500]
+
+    if not clean_story and not clean_song and media_kind == "none":
+        raise HTTPException(
+            status_code=400,
+            detail="Write a short note/story, add a song title, or record/attach a 1-min clip.",
+        )
+
+    clean_reunion = reunion_schedule.strip()[:80]
+    if clean_reunion:
+        row = await db.get(AppSetting, f"reunion_reminder:{care_profile_id}")
+        if row is None:
+            db.add(AppSetting(key=f"reunion_reminder:{care_profile_id}", value=clean_reunion, updated_at=datetime.now(UTC)))
+        else:
+            row.value = clean_reunion
+            row.updated_at = datetime.now(UTC)
+
+    moment = FamilyMoment(
+        care_profile_id=care_profile_id,
+        author_user_id=actor.id,
+        author_name=actor.display_name[:120],
+        prompt_text=(prompt_text.strip() or FAMILY_CONNECTION_PROMPTS[0])[:255],
+        mood=clean_mood,
+        story_text=clean_story,
+        song_or_memory_title=clean_song,
+        media_kind=media_kind,
+        media_filename=media_filename,
+        media_path=media_path,
+        reunion_schedule=clean_reunion,
+        reactions_json=[],
+    )
+    db.add(moment)
+    await db.flush()
+
+    await record_audit_log(
+        db,
+        actor_user_id=actor.id,
+        care_profile_id=profile.id,
+        action="family_moment_shared",
+        resource_type="family_moment",
+        resource_id=moment.id,
+        details={"mood": clean_mood, "media_kind": media_kind},
+    )
+    await db.commit()
+
+    # Warm ping to linked Telegram family members (non-blocking best-effort)
+    memberships = list(
+        (
+            await db.scalars(
+                select(CareCircleMembership).where(
+                    CareCircleMembership.care_profile_id == care_profile_id,
+                    CareCircleMembership.status == "active",
+                )
+            )
+        ).all()
+    )
+    notify_user_ids = {m.caregiver_user_id for m in memberships} | {profile.owner_user_id}
+    notify_user_ids.discard(actor.id)
+    telegram_notified = 0
+    if notify_user_ids:
+        links = list(
+            (
+                await db.scalars(
+                    select(ChannelLink).where(
+                        ChannelLink.user_id.in_(notify_user_ids),
+                        ChannelLink.channel == "telegram",
+                    )
+                )
+            ).all()
+        )
+        preview = clean_story[:140] or clean_song or "Shared a 1-min voice/video moment!"
+        for lk in links:
+            chat_id = lk.sender_handle.replace("tg:", "").strip()
+            if chat_id.isdigit():
+                ok = await send_telegram_message(
+                    chat_id,
+                    f"💛 Family Moment from {actor.display_name}:\n\"{preview}\"\n\nOpen CareCircle on {settings.frontend_public_url} to reply or call!",
+                    settings,
+                )
+                if ok:
+                    telegram_notified += 1
+
+    return {"moment": _serialize_moment(moment), "telegram_notified": telegram_notified}
+
+
+@router.get("/moments/{moment_id}/media")
+async def stream_family_moment_media(
+    moment_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Stream uploaded audio song or 1-min video clip to authorized CareCircle members."""
+    moment = await db.get(FamilyMoment, moment_id)
+    if moment is None or not moment.media_path:
+        raise HTTPException(status_code=404, detail="Media moment not found.")
+    await _assert_circle_participant(db, actor_user_id, moment.care_profile_id)
+    path = Path(moment.media_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Media file is no longer available on disk.")
+    guessed, _ = mimetypes.guess_type(path.name)
+    default_mime = "video/webm" if moment.media_kind == "video" else "audio/webm"
+    return Response(content=path.read_bytes(), media_type=guessed or default_mime)
+
+
+@router.post("/moments/{moment_id}/react")
+async def react_to_family_moment(
+    moment_id: str,
+    payload: MomentReactionRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Append a warm reaction or reply from children, parents, or friends."""
+    moment = await db.get(FamilyMoment, moment_id)
+    if moment is None:
+        raise HTTPException(status_code=404, detail="Family moment not found.")
+    _, actor = await _assert_circle_participant(db, payload.actor_user_id, moment.care_profile_id)
+    clean_msg = payload.message.strip()[:280]
+    if not clean_msg:
+        raise HTTPException(status_code=400, detail="Reply message cannot be empty.")
+
+    reactions = list(moment.reactions_json or [])
+    reactions.append(
+        {
+            "id": str(uuid4())[:8],
+            "author_user_id": actor.id,
+            "author_name": actor.display_name,
+            "message": clean_msg,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    moment.reactions_json = reactions
+    await db.commit()
+    return {"moment": _serialize_moment(moment)}
+
+
+@router.delete("/moments/{moment_id}")
+async def delete_family_moment(
+    moment_id: str,
+    actor_user_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """Delete a FamilyMoment authored by this user or on a profile they own."""
+    moment = await db.get(FamilyMoment, moment_id)
+    if moment is None:
+        raise HTTPException(status_code=404, detail="Family moment not found.")
+    profile = await db.get(CareProfile, moment.care_profile_id)
+    if moment.author_user_id != actor_user_id and (profile is None or profile.owner_user_id != actor_user_id):
+        raise HTTPException(status_code=403, detail="Only the author or profile owner can delete this moment.")
+    await db.delete(moment)
+    await db.commit()
+    return {"deleted": True, "moment_id": moment_id}
+
+
+@router.post("/profiles/{care_profile_id}/reunion-nudge")
+async def send_family_reunion_nudge(
+    care_profile_id: str,
+    payload: ReunionNudgeRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Save friendly family reunion cadence & notify connected Telegram family/friends."""
+    profile, actor = await _assert_circle_participant(db, payload.actor_user_id, care_profile_id)
+    clean_schedule = payload.reunion_schedule.strip()[:80] or "Sundays 07:00 PM — Family Catch-Up Call"
+
+    row = await db.get(AppSetting, f"reunion_reminder:{care_profile_id}")
+    if row is None:
+        db.add(AppSetting(key=f"reunion_reminder:{care_profile_id}", value=clean_schedule, updated_at=datetime.now(UTC)))
+    else:
+        row.value = clean_schedule
+        row.updated_at = datetime.now(UTC)
+
+    memberships = list(
+        (
+            await db.scalars(
+                select(CareCircleMembership).where(
+                    CareCircleMembership.care_profile_id == care_profile_id,
+                    CareCircleMembership.status == "active",
+                )
+            )
+        ).all()
+    )
+    target_users = {m.caregiver_user_id for m in memberships} | {profile.owner_user_id}
+    target_users.discard(actor.id)
+    telegram_sent = 0
+    note_line = f"\nNote: {payload.custom_note.strip()}" if payload.custom_note.strip() else ""
+    share_text = (
+        f"💛 Friendly CareRakho Family Reunion Reminder from {actor.display_name}!\n"
+        f"Let's stay close & talk ({clean_schedule}).{note_line}\n"
+        f"Share a quick story or 1-min song/video on CareCircle: {settings.frontend_public_url}"
+    )
+
+    if target_users:
+        links = list(
+            (
+                await db.scalars(
+                    select(ChannelLink).where(
+                        ChannelLink.user_id.in_(target_users),
+                        ChannelLink.channel == "telegram",
+                    )
+                )
+            ).all()
+        )
+        for lk in links:
+            chat_id = lk.sender_handle.replace("tg:", "").strip()
+            if chat_id.isdigit() and await send_telegram_message(chat_id, share_text, settings):
+                telegram_sent += 1
+
+    await db.commit()
+    return {
+        "reunion_schedule": clean_schedule,
+        "telegram_notified": telegram_sent,
+        "share_text": share_text,
+        "mailto_url": f"mailto:?subject={quote('CareRakho Family Catch-Up Reminder')}&body={quote(share_text)}",
+    }

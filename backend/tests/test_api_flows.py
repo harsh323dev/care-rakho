@@ -1089,6 +1089,271 @@ async def test_register_with_long_email_and_resilient_webhook(api_client: AsyncC
     assert empty_wh.json()["ignored"] is True
 
 
+@pytest.mark.asyncio
+async def test_handwriting_ocr_shorthand_training_export_and_lexicon_learning(
+    api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    from unittest.mock import AsyncMock
+
+    import pymupdf
+    from PIL import Image, ImageDraw
+
+    from app.core.config import get_settings
+
+    # 1. Register user
+    reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={"display_name": "OCR Parent", "email": "ocr.parent@example.com", "password": "Password123!"},
+    )
+    assert reg.status_code == 201
+    uid = reg.json()["user"]["id"]
+    pid = reg.json()["care_profile_id"]
+
+    # 2. Digital PDF extraction with Indian doctor shorthand (zero cloud keys required!)
+    pdf_doc = pymupdf.open()
+    page = pdf_doc.new_page()
+    page.insert_text(
+        (50, 72),
+        "Dr. Verma Clinic\n"
+        "Tab. Dolo 650 mg 1-0-1 x 5 days after food\n"
+        "Cap Pan-D 1-0-0 BBF x 1 week\n"
+        "Tab Glycomet 500mg 1-0-1 ongoing\n",
+    )
+    pdf_bytes = pdf_doc.tobytes()
+
+    pdf_up = await api_client.post(
+        f"/api/v1/profiles/{pid}/prescriptions/upload",
+        data={"actor_user_id": uid},
+        files={"file": ("rx_digital.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert pdf_up.status_code == 200
+    pdf_body = pdf_up.json()
+    assert pdf_body["extraction_source"] == "pymupdf_deterministic"
+    assert pdf_body["regimen_count"] == 3
+    assert set(pdf_body["extracted_medicines"]) == {"Dolo 650", "Pan-D", "Glycomet 500"}
+
+    # 3. Simulated handwritten photo upload -> Vision returns misspelled 'ZyrtecTypoX' + shorthand -> learn correction
+    img = Image.new("RGB", (600, 300), "white")
+    draw = ImageDraw.Draw(img)
+    draw.text((20, 40), "Rx: Tab Dolo 650 1-0-1 x5d\nCap Atorvastatin 10mg HS", fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    jpg_bytes = buf.getvalue()
+
+    app_ref = api_client._transport.app  # type: ignore[attr-defined]
+    prev_settings_fn = app_ref.dependency_overrides[get_settings]
+    orig_settings = prev_settings_fn()
+    app_ref.dependency_overrides[get_settings] = lambda: orig_settings.model_copy(
+        update={"groq_api_key": "gsk_test_mock_key"}
+    )
+
+    mock_response_json = {
+        "doctor_name": "Dr. A. Mehta",
+        "clinic_name": "City Heart Care",
+        "clinic_phone": "+91-9811112222",
+        "raw_ocr_text": "Tab HandwriteX 500mg BD PC x 5d\nTab Atorvastatin 10mg 0-0-1 HS ongoing",
+        "regimens": [
+            {
+                "brand_name": "HandwriteX",
+                "strength": "500 mg",
+                "frequency_notation": "1-0-1 PC x 5d",
+                "course_type": "fixed_duration",
+                "schedule_slots": ["morning", "night"],
+                "timing_instruction": "PC",
+                "duration_days": 5,
+                "uncertain_fields": [],
+            },
+            {
+                "brand_name": "Atorvastatin 10mg",
+                "strength": "10 mg",
+                "frequency_notation": "0-0-1 HS ongoing",
+                "course_type": "ongoing",
+                "schedule_slots": ["night"],
+                "timing_instruction": "HS",
+                "duration_days": None,
+                "uncertain_fields": [],
+            },
+        ],
+    }
+
+    mock_post = AsyncMock(
+        return_value={"choices": [{"message": {"content": json.dumps(mock_response_json)}}]}
+    )
+    monkeypatch.setattr("app.modules.carerx.adapters._post_json_completion", mock_post)
+
+    try:
+        up1 = await api_client.post(
+            f"/api/v1/profiles/{pid}/prescriptions/upload",
+            data={"actor_user_id": uid},
+            files={"file": ("handwritten.jpg", jpg_bytes, "image/jpeg")},
+        )
+        assert up1.status_code == 200
+        up1_data = up1.json()
+        assert up1_data["extraction_source"] == "groq_llama4_maverick_vision"
+        assert up1_data["regimen_count"] == 2
+        rx1_id = up1_data["prescription_id"]
+
+        rx_list = (await api_client.get(f"/api/v1/profiles/{pid}/prescriptions", params={"actor_user_id": uid})).json()
+        target_rx = next(r for r in rx_list["prescriptions"] if r["id"] == rx1_id)
+        reg1, reg2 = target_rx["regimens"]
+        assert reg1["timing_instruction"] == "After food"
+        assert reg2["timing_instruction"] == "At bedtime"
+        assert "PMBI Code" in reg2["jan_aushadhi_note"]
+
+        # Human verifies & corrects 'HandwriteX' -> 'Dolo 650' -> trains learned OCR lexicon & marks training pair verified
+        ver = await api_client.post(
+            f"/api/v1/prescriptions/{rx1_id}/verify",
+            json={
+                "actor_user_id": uid,
+                "regimens": [
+                    {
+                        "regimen_id": reg1["id"],
+                        "brand_name": "Dolo 650",
+                        "strength": "500 mg",
+                        "course_type": "fixed_duration",
+                        "schedule_slots": ["morning", "night"],
+                        "timing_instruction": "After food",
+                        "duration_days": 5,
+                        "include": True,
+                        "confirmed_accurate": True,
+                    },
+                    {
+                        "regimen_id": reg2["id"],
+                        "brand_name": reg2["brand_name"],
+                        "strength": reg2["strength"],
+                        "course_type": "ongoing",
+                        "schedule_slots": ["night"],
+                        "timing_instruction": "At bedtime",
+                        "duration_days": None,
+                        "include": True,
+                        "confirmed_accurate": True,
+                    },
+                ],
+            },
+        )
+        assert ver.status_code == 200
+
+        # Upload a second Rx with the same handwriting typo -> learned lexicon auto-corrects to 'Dolo 650'!
+        up2 = await api_client.post(
+            f"/api/v1/profiles/{pid}/prescriptions/upload",
+            data={"actor_user_id": uid},
+            files={"file": ("handwritten2.jpg", jpg_bytes, "image/jpeg")},
+        )
+        assert up2.status_code == 200
+        assert "Dolo 650" in up2.json()["extracted_medicines"]
+
+        # Training dataset stats + JSONL export for VLM fine-tuning
+        stats = await api_client.get(
+            "/api/v1/carerx/training-dataset/stats",
+            params={"care_profile_id": pid, "actor_user_id": uid},
+        )
+        assert stats.status_code == 200
+        s_json = stats.json()
+        assert s_json["total_samples"] >= 3
+        assert s_json["verified_samples"] >= 1
+        assert s_json["learned_lexicon_entries"] >= 1
+
+        exported = await api_client.get(
+            "/api/v1/carerx/training-dataset/export",
+            params={"care_profile_id": pid, "actor_user_id": uid},
+        )
+        assert exported.status_code == 200
+        lines = [json.loads(line) for line in exported.text.strip().splitlines() if line.strip()]
+        assert len(lines) == 1
+        assert "messages" in lines[0] and lines[0]["metadata"]["human_corrected_count"] >= 1
+    finally:
+        app_ref.dependency_overrides[get_settings] = prev_settings_fn
+
+
+@pytest.mark.asyncio
+async def test_family_moments_media_reactions_and_reunion_nudge(api_client: AsyncClient) -> None:
+    # 1. Parent + Daughter/Friend sign up
+    parent_reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={"display_name": "Sunita Maa", "email": "sunita.moments@example.com", "password": "Password123!"},
+    )
+    child_reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={"display_name": "Priya Kid", "email": "priya.moments@example.com", "password": "Password123!"},
+    )
+    assert parent_reg.status_code == 201 and child_reg.status_code == 201
+    p_uid = parent_reg.json()["user"]["id"]
+    p_pid = parent_reg.json()["care_profile_id"]
+    c_uid = child_reg.json()["user"]["id"]
+
+    # 2. Parent connects Daughter/Friend to CareCircle
+    inv = await api_client.post(
+        "/api/v1/family/caregivers/invite",
+        json={
+            "actor_user_id": p_uid,
+            "care_profile_id": p_pid,
+            "caregiver_identifier": "priya.moments@example.com",
+            "relationship_label": "Daughter",
+        },
+    )
+    assert inv.status_code == 201
+    assert inv.json()["status"] == "active"
+
+    # 3. Daughter sees Parent in CareCircle overview
+    c_overview = await api_client.get("/api/v1/family/overview", params={"actor_user_id": c_uid})
+    assert c_overview.status_code == 200
+    assert any(m["care_profile_id"] == p_pid for m in c_overview.json()["members"])
+
+    # 4. Parent shares a story + song title + audio clip
+    mom_res = await api_client.post(
+        f"/api/v1/family/profiles/{p_pid}/moments",
+        data={
+            "actor_user_id": p_uid,
+            "mood": "happy",
+            "prompt_text": "Share how your day went",
+            "story_text": "Aaj dhoop bahut acchi thi, bachpan ki yaad aa gayi jab tum log school jaate the!",
+            "song_or_memory_title": "Lakdi Ki Kaathi (1-min hum)",
+            "reunion_schedule": "Sundays 07:00 PM — Family Video Call",
+        },
+        files={"media_file": ("song.webm", b"WEBM_FAKE_AUDIO_BYTES", "audio/webm")},
+    )
+    assert mom_res.status_code == 201
+    moment_id = mom_res.json()["moment"]["id"]
+    assert mom_res.json()["moment"]["media_kind"] == "audio"
+    assert mom_res.json()["moment"]["has_media"] is True
+
+    # 5. Daughter views moments, streams clip, and posts a warm reply
+    feed = await api_client.get(
+        f"/api/v1/family/profiles/{p_pid}/moments",
+        params={"actor_user_id": c_uid},
+    )
+    assert feed.status_code == 200
+    assert len(feed.json()["moments"]) == 1
+
+    media = await api_client.get(
+        f"/api/v1/family/moments/{moment_id}/media",
+        params={"actor_user_id": c_uid},
+    )
+    assert media.status_code == 200
+    assert media.content == b"WEBM_FAKE_AUDIO_BYTES"
+
+    react = await api_client.post(
+        f"/api/v1/family/moments/{moment_id}/react",
+        json={"actor_user_id": c_uid, "message": "Love you Maa! Calling you at 7 PM!"},
+    )
+    assert react.status_code == 200
+    assert len(react.json()["moment"]["reactions"]) == 1
+
+    # 6. Reunion reminder nudge
+    nudge = await api_client.post(
+        f"/api/v1/family/profiles/{p_pid}/reunion-nudge",
+        json={
+            "actor_user_id": p_uid,
+            "reunion_schedule": "Sundays 07:00 PM — Family Chai & Video Call",
+            "custom_note": "Miss you all, let's talk this Sunday!",
+        },
+    )
+    assert nudge.status_code == 200
+    assert "Sundays 07:00 PM" in nudge.json()["share_text"]
+
+
 
 
 

@@ -73,11 +73,11 @@ class Settings(BaseSettings):
             mode = "local_safe_mode"
 
         if groq_ready and gemini_ready:
-            rx_vision_label = "Groq Vision (Qwen3.8) + Gemini 3.8 Flash"
+            rx_vision_label = "Groq Vision (Llama 4) + Gemini 2.5 Flash"
         elif groq_ready:
-            rx_vision_label = "Groq Vision (Qwen3.8)"
+            rx_vision_label = "Groq Vision (Llama 4 Maverick/Scout)"
         elif gemini_ready:
-            rx_vision_label = "Gemini 3.8 Flash Vision"
+            rx_vision_label = "Gemini 2.5 Flash Vision"
         elif ollama_ready:
             rx_vision_label = f"Local Ollama ({self.ollama_model})"
         else:

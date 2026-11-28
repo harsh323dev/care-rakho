@@ -402,4 +402,52 @@ class AppSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class RxTrainingSample(Base):
+    """Human-verified handwriting OCR training pair & correction telemetry for future fine-tuning."""
+
+    __tablename__ = "rx_training_samples"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    prescription_id: Mapped[str] = mapped_column(
+        ForeignKey("prescriptions.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    document_sha256: Mapped[str] = mapped_column(String(64), default="")
+    extraction_source: Mapped[str] = mapped_column(String(64), default="unknown")
+    raw_ocr_text: Mapped[str] = mapped_column(Text, default="")
+    predicted_json: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    verified_json: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    human_corrected_count: Mapped[int] = mapped_column(Integer, default=0)
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class FamilyMoment(Base):
+    """Warm family stories, daily mood check-ins, 1-min song/video notes & reunion reminders."""
+
+    __tablename__ = "family_moments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    author_user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    author_name: Mapped[str] = mapped_column(String(120))
+    prompt_text: Mapped[str] = mapped_column(String(255), default="")
+    mood: Mapped[str] = mapped_column(String(32), default="happy")
+    story_text: Mapped[str] = mapped_column(Text, default="")
+    song_or_memory_title: Mapped[str] = mapped_column(String(160), default="")
+    media_kind: Mapped[str] = mapped_column(String(24), default="none")  # none | audio | video
+    media_filename: Mapped[str] = mapped_column(String(255), default="")
+    media_path: Mapped[str] = mapped_column(String(500), default="")
+    reunion_schedule: Mapped[str] = mapped_column(String(80), default="")
+    reactions_json: Mapped[list] = mapped_column(JSONVariant, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 

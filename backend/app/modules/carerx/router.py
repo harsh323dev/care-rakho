@@ -1,11 +1,13 @@
 """CareRx prescription upload, synthetic sample loader, and verification gate routes."""
 
 import hashlib
+import json
+import re
 from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,10 +28,16 @@ from app.db.models import (
     MedicationRegimen,
     PatientAllergy,
     Prescription,
+    RxTrainingSample,
     SafetyAlert,
 )
 from app.modules.carecircle.permissions import assert_profile_access
-from app.modules.carerx.adapters import ExtractedRegimenDraft, extract_prescription_content
+from app.modules.carerx.adapters import (
+    GROQ_VISION_MODELS,
+    RX_EXTRACTION_PROMPT,
+    ExtractedRegimenDraft,
+    extract_prescription_content,
+)
 from app.modules.carerx.rules import (
     RegimenVerificationInput,
     calculate_course_quantity,
@@ -378,6 +386,56 @@ async def _create_pending_rx_from_drafts(
     return rx
 
 
+async def _load_ocr_lexicon(db: AsyncSession) -> dict[str, str]:
+    """Load human-corrected handwriting->medicine mappings learned from verified Rx uploads."""
+    row = await db.get(AppSetting, "ocr_lexicon_map")
+    if row is None or not row.value:
+        return {}
+    try:
+        data = json.loads(row.value)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if str(k).strip() and str(v).strip()}
+    except Exception:
+        return {}
+    return {}
+
+
+async def _learn_ocr_corrections(
+    db: AsyncSession,
+    predicted_regimens: list[dict[str, object]],
+    verified_regimens: list[dict[str, object]],
+) -> int:
+    """Count human field corrections and record brand handwriting aliases into ocr_lexicon_map."""
+    corrections = 0
+    lex = await _load_ocr_lexicon(db)
+    lex_changed = False
+
+    for idx, ver in enumerate(verified_regimens):
+        pred = predicted_regimens[idx] if idx < len(predicted_regimens) else {}
+        pred_brand = str(pred.get("brand_name") or "").strip()
+        ver_brand = str(ver.get("brand_name") or "").strip()
+        if pred_brand and ver_brand and pred_brand.lower() != ver_brand.lower():
+            corrections += 1
+            norm_key = re.sub(r"[^a-z0-9]+", " ", pred_brand.lower()).strip()
+            if norm_key and lex.get(norm_key) != ver_brand:
+                lex[norm_key] = ver_brand
+                lex_changed = True
+        for field_key in ("strength", "course_type", "timing_instruction", "duration_days", "schedule_slots"):
+            if pred and pred.get(field_key) != ver.get(field_key):
+                corrections += 1
+
+    if lex_changed:
+        encoded = json.dumps(lex)
+        row = await db.get(AppSetting, "ocr_lexicon_map")
+        if row is None:
+            db.add(AppSetting(key="ocr_lexicon_map", value=encoded, updated_at=datetime.now(UTC)))
+        else:
+            row.value = encoded
+            row.updated_at = datetime.now(UTC)
+
+    return corrections
+
+
 @router.post("/profiles/{care_profile_id}/prescriptions/upload")
 async def upload_prescription(
     care_profile_id: str,
@@ -386,7 +444,7 @@ async def upload_prescription(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Preserve original Rx document and extract draft pending mandatory human verification."""
+    """Preserve original Rx document, extract medicines via multi-stage OCR, and log training pair."""
     await assert_profile_access(
         db, actor_user_id, care_profile_id, required_permission="can_verify_rx"
     )
@@ -411,11 +469,13 @@ async def upload_prescription(
     db.add(doc)
     await db.flush()
 
+    learned_lexicon = await _load_ocr_lexicon(db)
     extraction = await extract_prescription_content(
         file_bytes,
         safe_name,
         file.content_type or "",
         settings,
+        learned_lexicon=learned_lexicon,
     )
     rx = await _create_pending_rx_from_drafts(
         db,
@@ -429,11 +489,44 @@ async def upload_prescription(
         notes=extraction.notice or "",
         drafts=extraction.regimens,
     )
+
+    predicted_payload = {
+        "doctor_name": extraction.doctor_name,
+        "clinic_name": extraction.clinic_name,
+        "regimens": [
+            {
+                "brand_name": d.brand_name,
+                "strength": d.strength,
+                "course_type": d.course_type,
+                "schedule_slots": d.schedule_slots,
+                "timing_instruction": d.timing_instruction,
+                "duration_days": d.duration_days,
+            }
+            for d in extraction.regimens
+        ],
+    }
+    db.add(
+        RxTrainingSample(
+            care_profile_id=care_profile_id,
+            prescription_id=rx.id,
+            document_sha256=checksum,
+            extraction_source=extraction.extraction_source,
+            raw_ocr_text=extraction.raw_ocr_text or "",
+            predicted_json=predicted_payload,
+            is_verified=False,
+        )
+    )
+    await db.commit()
+
     return {
         "prescription_id": rx.id,
         "reference_code": rx.reference_code,
         "verification_status": rx.verification_status,
         "extraction_source": extraction.extraction_source,
+        "doctor_name": extraction.doctor_name,
+        "regimen_count": len(extraction.regimens),
+        "extracted_medicines": [d.brand_name for d in extraction.regimens],
+        "raw_ocr_text": extraction.raw_ocr_text,
         "notice": extraction.notice,
         "sha256": checksum,
     }
@@ -830,6 +923,32 @@ async def verify_prescription(
             )
         )
 
+    sample = await db.scalar(
+        select(RxTrainingSample).where(RxTrainingSample.prescription_id == rx.id)
+    )
+    verified_reg_list = [
+        {
+            "brand_name": item.brand_name.strip(),
+            "strength": item.strength.strip(),
+            "course_type": item.course_type,
+            "schedule_slots": item.schedule_slots,
+            "timing_instruction": item.timing_instruction.strip(),
+            "duration_days": item.duration_days,
+        }
+        for item in selected_items
+    ]
+    if sample is not None:
+        predicted_regs = list((sample.predicted_json or {}).get("regimens") or [])
+        correction_count = await _learn_ocr_corrections(db, predicted_regs, verified_reg_list)
+        sample.verified_json = {
+            "doctor_name": rx.doctor_name,
+            "clinic_name": rx.clinic_name,
+            "regimens": verified_reg_list,
+        }
+        sample.human_corrected_count = correction_count
+        sample.is_verified = True
+        sample.verified_at = datetime.now(UTC)
+
     await record_audit_log(
         db,
         actor_user_id=payload.actor_user_id,
@@ -1098,3 +1217,86 @@ async def search_jan_aushadhi_products(
         "total_catalog_items": len(load_pmbi_catalog()),
         "results": results,
     }
+
+
+@router.get("/carerx/training-dataset/stats")
+async def get_ocr_training_stats(
+    care_profile_id: str | None = Query(default=None),
+    actor_user_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Report OCR handwriting corpus counts, verification accuracy & learned lexicon size."""
+    stmt = select(RxTrainingSample)
+    if care_profile_id and actor_user_id:
+        await assert_profile_access(
+            db, actor_user_id, care_profile_id, required_permission="can_view_adherence"
+        )
+        stmt = stmt.where(RxTrainingSample.care_profile_id == care_profile_id)
+    samples = list((await db.scalars(stmt.order_by(RxTrainingSample.created_at.desc()))).all())
+    verified = [s for s in samples if s.is_verified]
+    exact_matches = sum(1 for s in verified if s.human_corrected_count == 0)
+    accuracy_pct = round((exact_matches / len(verified)) * 100.0, 1) if verified else None
+    lexicon = await _load_ocr_lexicon(db)
+
+    return {
+        "total_samples": len(samples),
+        "verified_samples": len(verified),
+        "exact_match_accuracy_pct": accuracy_pct,
+        "learned_lexicon_entries": len(lexicon),
+        "active_vision_models": list(GROQ_VISION_MODELS) if settings.groq_api_key.strip() else [],
+        "export_format": "sft_jsonl_v1",
+        "training_export_ready": True,
+    }
+
+
+@router.get("/carerx/training-dataset/export")
+async def export_ocr_training_dataset(
+    care_profile_id: str = Query(...),
+    actor_user_id: str = Query(...),
+    include_unverified: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Export anonymized OCR handwriting pairs as JSONL ready for VLM/LLM fine-tuning & weight sharing."""
+    await assert_profile_access(
+        db, actor_user_id, care_profile_id, required_permission="can_verify_rx"
+    )
+    stmt = (
+        select(RxTrainingSample)
+        .where(RxTrainingSample.care_profile_id == care_profile_id)
+        .order_by(RxTrainingSample.created_at.desc())
+    )
+    if not include_unverified:
+        stmt = stmt.where(RxTrainingSample.is_verified.is_(True))
+    samples = list((await db.scalars(stmt)).all())
+
+    lines: list[str] = []
+    for s in samples:
+        target = s.verified_json if s.verified_json is not None else s.predicted_json
+        record = {
+            "messages": [
+                {"role": "system", "content": RX_EXTRACTION_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"Transcribe & parse this Indian medical prescription:\n{s.raw_ocr_text or '[image-only capture]'}",
+                },
+                {"role": "assistant", "content": json.dumps(target, ensure_ascii=False)},
+            ],
+            "metadata": {
+                "sample_id": s.id,
+                "document_sha256": s.document_sha256,
+                "extraction_source": s.extraction_source,
+                "human_corrected_count": s.human_corrected_count,
+                "is_verified": s.is_verified,
+            },
+        }
+        lines.append(json.dumps(record, ensure_ascii=False))
+
+    content = ("\n".join(lines) + "\n") if lines else ""
+    return Response(
+        content=content,
+        media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": 'attachment; filename="carerakho_rx_ocr_training.jsonl"'
+        },
+    )

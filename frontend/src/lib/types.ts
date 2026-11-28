@@ -238,3 +238,45 @@ export interface TimelineResponse {
     created_at: string;
   }>;
 }
+
+export interface OcrTrainingStats {
+  total_samples: number;
+  verified_samples: number;
+  exact_match_accuracy_pct: number | null;
+  learned_lexicon_entries: number;
+  active_vision_models: string[];
+  export_format: string;
+  training_export_ready: boolean;
+}
+
+export interface FamilyMomentReaction {
+  id: string;
+  author_user_id: string;
+  author_name: string;
+  message: string;
+  created_at: string;
+}
+
+export interface FamilyMomentItem {
+  id: string;
+  care_profile_id: string;
+  author_user_id: string;
+  author_name: string;
+  prompt_text: string;
+  mood: "happy" | "grateful" | "missing_family" | "calm" | string;
+  story_text: string;
+  song_or_memory_title: string;
+  media_kind: "none" | "audio" | "video" | string;
+  media_filename: string;
+  has_media: boolean;
+  reunion_schedule: string;
+  reactions: FamilyMomentReaction[];
+  created_at: string;
+}
+
+export interface FamilyMomentsResponse {
+  care_profile_id: string;
+  prompts: string[];
+  reunion_schedule: string;
+  moments: FamilyMomentItem[];
+}

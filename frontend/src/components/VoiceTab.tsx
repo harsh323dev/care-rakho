@@ -28,6 +28,7 @@ interface VoiceTabProps {
   onEnableNotifications?: () => Promise<void>;
   onTriggerCareCall?: () => void;
   onShareApp?: () => Promise<void>;
+  onOpenFamilyMoments?: () => void;
   onVoiceText: (text: string) => Promise<VoiceTurnResponse | null>;
   onVoiceAudio: (blob: Blob) => Promise<VoiceTurnResponse | null>;
   onDoseAction: (doseId: string, action: "confirm" | "miss") => Promise<void>;
@@ -50,6 +51,7 @@ export function VoiceTab({
   onEnableNotifications,
   onTriggerCareCall,
   onShareApp,
+  onOpenFamilyMoments,
   onVoiceText,
   onVoiceAudio,
   onDoseAction,
@@ -500,6 +502,29 @@ export function VoiceTab({
           )}
         </div>
       </section>
+
+      {/* Warm Family Connection Prompt */}
+      {onOpenFamilyMoments && (
+        <section className="rounded-[28px] border border-amber-200/90 bg-gradient-to-r from-amber-50 via-orange-50/70 to-rose-50/60 p-4 shadow-xs sm:p-5">
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div>
+              <p className="text-xs font-extrabold uppercase tracking-wider text-amber-900">
+                💛 Apno Se Judein • Daily Family Story
+              </p>
+              <p className="mt-0.5 text-sm font-bold text-slate-900">
+                How was your day today? Share a short memory about your kids, hum a 1-min song, or send a reunion reminder.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenFamilyMoments}
+              className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-2xl bg-amber-600 px-4 text-xs font-extrabold text-white shadow-xs transition hover:bg-amber-700"
+            >
+              <Sparkles className="h-4 w-4" /> Share Story / Song
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* 24x7 Helpline & Family Emergency Strip */}
       <section className="rounded-[32px] border border-rose-200/90 bg-gradient-to-r from-rose-50/80 via-white to-rose-50/60 p-5 shadow-sm sm:p-6">

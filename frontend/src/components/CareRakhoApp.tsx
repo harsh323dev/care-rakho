@@ -37,7 +37,9 @@ import type {
   CaregiverGrant,
   ChannelEventItem,
   ChannelLinkItem,
+  FamilyMomentsResponse,
   FamilyOverviewResponse,
+  OcrTrainingStats,
   PrescriptionItem,
   SystemStatus,
   TimelineResponse,
@@ -57,6 +59,8 @@ export function CareRakhoApp() {
   const [todayData, setTodayData] = useState<TodayCareResponse | null>(null);
   const [prescriptions, setPrescriptions] = useState<PrescriptionItem[]>([]);
   const [timeline, setTimeline] = useState<TimelineResponse | null>(null);
+  const [ocrStats, setOcrStats] = useState<OcrTrainingStats | null>(null);
+  const [momentsData, setMomentsData] = useState<FamilyMomentsResponse | null>(null);
   const [lastVoiceReply, setLastVoiceReply] = useState<VoiceTurnResponse | null>(null);
   const [urgentModal, setUrgentModal] = useState<VoiceTurnResponse["urgent_guidance"]>(null);
   const [accessError, setAccessError] = useState<string | null>(null);
@@ -161,7 +165,7 @@ export function CareRakhoApp() {
       setAuthReady(true);
       if (!actorId || !targetProfileId) return;
 
-      const [todayRes, rxRes, tlRes, chRes, linksRes] = await Promise.all([
+      const [todayRes, rxRes, tlRes, chRes, linksRes, ocrRes, momentsRes] = await Promise.all([
         fetch(
           `/api/v1/profiles/${targetProfileId}/today?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
@@ -180,6 +184,14 @@ export function CareRakhoApp() {
         ),
         fetch(
           `/api/v1/channels/links?actor_user_id=${encodeURIComponent(actorId)}`,
+          { cache: "no-store" }
+        ),
+        fetch(
+          `/api/v1/carerx/training-dataset/stats?care_profile_id=${encodeURIComponent(targetProfileId)}&actor_user_id=${encodeURIComponent(actorId)}`,
+          { cache: "no-store" }
+        ),
+        fetch(
+          `/api/v1/family/profiles/${targetProfileId}/moments?actor_user_id=${encodeURIComponent(actorId)}`,
           { cache: "no-store" }
         ),
       ]);
@@ -210,6 +222,8 @@ export function CareRakhoApp() {
         const linksPayload = await linksRes.json();
         setChannelLinks(linksPayload.links || []);
       }
+      if (ocrRes.ok) setOcrStats(await ocrRes.json());
+      if (momentsRes.ok) setMomentsData(await momentsRes.json());
 
       // First-time user (0 prescriptions) lands on Rx upload; returning users land on Daily Log & Helpline
       if (routeToDefaultTab || !initialRoutedRef.current) {
@@ -441,9 +455,97 @@ export function CareRakhoApp() {
       method: "POST",
       body: form,
     });
-    const body = await res.json();
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return body.detail || "Could not upload prescription file.";
+    }
     await loadAll(actorSlugOrId, selectedProfileId);
+    if (body.regimen_count > 0 && Array.isArray(body.extracted_medicines)) {
+      return `Extracted ${body.regimen_count} medicine(s): ${body.extracted_medicines.join(", ")}. Review below & tap Verify & Activate Schedule!`;
+    }
     return body.notice || null;
+  }
+
+  async function handleCreateMoment(payload: {
+    care_profile_id: string;
+    mood: string;
+    prompt_text: string;
+    story_text: string;
+    song_or_memory_title: string;
+    reunion_schedule: string;
+    media_file?: File | Blob;
+    media_filename?: string;
+  }): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const form = new FormData();
+    form.set("actor_user_id", activeActorId);
+    form.set("mood", payload.mood);
+    form.set("prompt_text", payload.prompt_text);
+    form.set("story_text", payload.story_text);
+    form.set("song_or_memory_title", payload.song_or_memory_title);
+    form.set("reunion_schedule", payload.reunion_schedule);
+    if (payload.media_file) {
+      form.set("media_file", payload.media_file, payload.media_filename || "moment.webm");
+    }
+    const res = await fetch(`/api/v1/family/profiles/${payload.care_profile_id}/moments`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return err.detail || "Could not share family moment.";
+    }
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return null;
+  }
+
+  async function handleReactMoment(momentId: string, message: string): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch(`/api/v1/family/moments/${momentId}/react`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actor_user_id: activeActorId, message }),
+    });
+    if (!res.ok) return "Could not post reply.";
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return null;
+  }
+
+  async function handleDeleteMoment(momentId: string): Promise<string | null> {
+    if (!activeActorId) return "No active user.";
+    const res = await fetch(
+      `/api/v1/family/moments/${momentId}?actor_user_id=${encodeURIComponent(activeActorId)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) return "Could not delete moment.";
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return null;
+  }
+
+  async function handleSendReunionNudge(payload: {
+    care_profile_id: string;
+    reunion_schedule: string;
+    custom_note: string;
+  }): Promise<{ ok: boolean; shareText?: string; mailtoUrl?: string; telegramNotified?: number }> {
+    if (!activeActorId) return { ok: false };
+    const res = await fetch(`/api/v1/family/profiles/${payload.care_profile_id}/reunion-nudge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actor_user_id: activeActorId,
+        reunion_schedule: payload.reunion_schedule,
+        custom_note: payload.custom_note,
+      }),
+    });
+    if (!res.ok) return { ok: false };
+    const data = await res.json().catch(() => ({}));
+    await loadAll(actorSlugOrId, selectedProfileId);
+    return {
+      ok: true,
+      shareText: data.share_text || "",
+      mailtoUrl: data.mailto_url || "",
+      telegramNotified: Number(data.telegram_notified || 0),
+    };
   }
 
   async function handleCreateManualRx(payload: {
@@ -955,6 +1057,7 @@ export function CareRakhoApp() {
       schedule_slots: string[];
       timing_instruction: string;
       duration_days: number | null;
+      reminder_time?: string;
       include: boolean;
       confirmed_accurate: boolean;
     }>
@@ -1377,6 +1480,7 @@ export function CareRakhoApp() {
                 onEnableNotifications={handleEnableNotifications}
                 onTriggerCareCall={() => triggerFreeCareCall()}
                 onShareApp={handleShareApp}
+                onOpenFamilyMoments={() => setActiveTab("family")}
                 onVoiceText={handleVoiceText}
                 onVoiceAudio={handleVoiceAudio}
                 onDoseAction={handleDoseAction}
@@ -1391,6 +1495,10 @@ export function CareRakhoApp() {
                 canVerifyRx={Boolean(activeMember?.permissions.can_verify_rx)}
                 isFirstRun={prescriptions.length === 0}
                 notificationsEnabled={notificationsEnabled}
+                ocrStats={ocrStats}
+                rxVisionLabel={systemStatus?.ai.rx_vision_label || ""}
+                careProfileId={selectedProfileId}
+                actorUserId={activeActorId}
                 onEnableNotifications={handleEnableNotifications}
                 onUploadFile={handleUploadFile}
                 onCreateManualRx={handleCreateManualRx}
@@ -1425,15 +1533,21 @@ export function CareRakhoApp() {
             {activeTab === "family" && (
               <FamilyTab
                 language={language}
+                actorUserId={activeActorId}
                 members={familyOverview?.members || []}
                 selectedProfileId={selectedProfileId}
                 timeline={timeline}
+                momentsData={momentsData}
                 onSelectProfile={handleProfileSelect}
                 onAcknowledgeAlert={handleAcknowledgeAlert}
                 onAddMember={handleAddMember}
                 onAddAllergy={handleAddAllergy}
                 onInviteCaregiver={handleInviteCaregiver}
                 onUpdateConsent={handleUpdateConsent}
+                onCreateMoment={handleCreateMoment}
+                onReactMoment={handleReactMoment}
+                onDeleteMoment={handleDeleteMoment}
+                onSendReunionNudge={handleSendReunionNudge}
               />
             )}
           </>

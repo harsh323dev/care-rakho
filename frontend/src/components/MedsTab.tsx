@@ -17,7 +17,12 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppLanguage, PrescriptionItem, PrescriptionRegimen } from "@/lib/types";
+import type {
+  AppLanguage,
+  OcrTrainingStats,
+  PrescriptionItem,
+  PrescriptionRegimen,
+} from "@/lib/types";
 
 interface RegimenPatchPayload {
   brand_name: string;
@@ -35,6 +40,10 @@ interface MedsTabProps {
   canVerifyRx: boolean;
   isFirstRun?: boolean;
   notificationsEnabled?: boolean;
+  ocrStats?: OcrTrainingStats | null;
+  rxVisionLabel?: string;
+  careProfileId?: string;
+  actorUserId?: string;
   onEnableNotifications?: () => Promise<void>;
   onUploadFile: (file: File) => Promise<string | null>;
   onCreateManualRx: (
@@ -81,6 +90,10 @@ export function MedsTab({
   canVerifyRx,
   isFirstRun = false,
   notificationsEnabled = false,
+  ocrStats = null,
+  rxVisionLabel = "",
+  careProfileId = "",
+  actorUserId = "",
   onEnableNotifications,
   onUploadFile,
   onCreateManualRx,
@@ -90,6 +103,7 @@ export function MedsTab({
   onVerifyPrescription,
 }: MedsTabProps) {
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [uploadingRx, setUploadingRx] = useState(false);
   const [showManualForm, setShowManualForm] = useState(false);
   const [manualDoctor, setManualDoctor] = useState("");
   const [manualBrand, setManualBrand] = useState("");
@@ -203,10 +217,16 @@ export function MedsTab({
 
   async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const notice = await onUploadFile(file);
-    setUploadNotice(notice || "Prescription uploaded and queued below for verification.");
-    e.target.value = "";
+    if (!file || uploadingRx) return;
+    setUploadingRx(true);
+    setUploadNotice("Reading prescription handwriting & matching medicines...");
+    try {
+      const notice = await onUploadFile(file);
+      setUploadNotice(notice || "Prescription uploaded and queued below for verification.");
+    } finally {
+      setUploadingRx(false);
+      e.target.value = "";
+    }
   }
 
   function formatRxSource(src: string): string {
@@ -270,11 +290,18 @@ export function MedsTab({
               >
                 <PlusCircle className="h-4.5 w-4.5" /> Add Medicine Manually
               </button>
-              <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-2xl bg-teal-700 px-4 text-sm font-semibold text-white hover:bg-teal-800">
-                <FileUp className="h-4.5 w-4.5" /> Upload Rx
+              <label
+                className={`inline-flex min-h-[44px] items-center gap-2 rounded-2xl px-4 text-sm font-semibold text-white ${
+                  uploadingRx
+                    ? "cursor-wait bg-teal-600 opacity-80"
+                    : "cursor-pointer bg-teal-700 hover:bg-teal-800"
+                }`}
+              >
+                <FileUp className="h-4.5 w-4.5" /> {uploadingRx ? "Reading Rx..." : "Upload Rx"}
                 <input
                   type="file"
                   accept="image/*,.pdf"
+                  disabled={uploadingRx}
                   onChange={handleFileChange}
                   className="hidden"
                 />
@@ -441,7 +468,7 @@ export function MedsTab({
               <Search className="h-3.5 w-3.5 text-sky-700" /> Official Jan Aushadhi MRP Finder
             </span>
             <span className="text-[11px] font-semibold text-sky-800">
-              Source: PMBI Government List (janaushadhi.gov.in)
+              Source: PMBI Government List (2,453 official items • janaushadhi.gov.in)
             </span>
           </div>
           <div className="mt-2 flex gap-2">
@@ -504,6 +531,34 @@ export function MedsTab({
             </div>
           )}
         </div>
+
+        {/* AI Handwriting OCR & Fine-Tuning Dataset Bar */}
+        {canVerifyRx && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+            <div className="space-y-0.5">
+              <p className="font-bold text-slate-800">
+                Handwriting OCR Engine:{" "}
+                <span className="text-teal-800">{rxVisionLabel || "Multi-Stage Rx Parser"}</span>
+              </p>
+              <p className="text-[11px] text-slate-600">
+                Verified training pairs: <strong>{ocrStats?.verified_samples ?? 0}</strong> •
+                Learned doctor corrections: <strong>{ocrStats?.learned_lexicon_entries ?? 0}</strong>
+                {ocrStats?.exact_match_accuracy_pct !== null &&
+                  ocrStats?.exact_match_accuracy_pct !== undefined &&
+                  ` • Exact match: ${ocrStats.exact_match_accuracy_pct}%`}
+              </p>
+            </div>
+            {careProfileId && actorUserId && (
+              <a
+                href={`/api/v1/carerx/training-dataset/export?care_profile_id=${encodeURIComponent(careProfileId)}&actor_user_id=${encodeURIComponent(actorUserId)}&include_unverified=true`}
+                download="carerakho_rx_ocr_training.jsonl"
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
+              >
+                Export Training Data (.jsonl)
+              </a>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Prescriptions List */}

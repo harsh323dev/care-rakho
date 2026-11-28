@@ -1,11 +1,31 @@
 "use client";
 
-import { useState } from "react";
-import { Check, ClipboardCopy, Copy, FileClock, Mail, ShieldCheck, ShieldOff, UserPlus, Users } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  CalendarHeart,
+  Check,
+  ClipboardCopy,
+  Copy,
+  FileClock,
+  Heart,
+  Mail,
+  Mic,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  ShieldOff,
+  Sparkles,
+  Square,
+  Trash2,
+  UserPlus,
+  Users,
+  Video,
+} from "lucide-react";
 import type {
   AppLanguage,
   CaregiverGrant,
   FamilyMemberCard,
+  FamilyMomentsResponse,
   TimelineResponse,
 } from "@/lib/types";
 
@@ -19,9 +39,11 @@ interface InviteResultState {
 
 interface FamilyTabProps {
   language: AppLanguage;
+  actorUserId: string;
   members: FamilyMemberCard[];
   selectedProfileId: string;
   timeline: TimelineResponse | null;
+  momentsData: FamilyMomentsResponse | null;
   onSelectProfile: (profileId: string) => void;
   onAcknowledgeAlert: (alertId: string) => Promise<void>;
   onAddMember: (payload: {
@@ -51,19 +73,42 @@ interface FamilyTabProps {
       >
     >
   ) => Promise<void>;
+  onCreateMoment: (payload: {
+    care_profile_id: string;
+    mood: string;
+    prompt_text: string;
+    story_text: string;
+    song_or_memory_title: string;
+    reunion_schedule: string;
+    media_file?: File | Blob;
+    media_filename?: string;
+  }) => Promise<string | null>;
+  onReactMoment: (momentId: string, message: string) => Promise<string | null>;
+  onDeleteMoment: (momentId: string) => Promise<string | null>;
+  onSendReunionNudge: (payload: {
+    care_profile_id: string;
+    reunion_schedule: string;
+    custom_note: string;
+  }) => Promise<{ ok: boolean; shareText?: string; mailtoUrl?: string; telegramNotified?: number }>;
 }
 
 export function FamilyTab({
   language,
+  actorUserId,
   members,
   selectedProfileId,
   timeline,
+  momentsData,
   onSelectProfile,
   onAcknowledgeAlert,
   onAddMember,
   onAddAllergy,
   onInviteCaregiver,
   onUpdateConsent,
+  onCreateMoment,
+  onReactMoment,
+  onDeleteMoment,
+  onSendReunionNudge,
 }: FamilyTabProps) {
   const [showAddMember, setShowAddMember] = useState(false);
   const [newName, setNewName] = useState("");
@@ -80,6 +125,89 @@ export function FamilyTab({
   const [inviting, setInviting] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
+
+  // Family Moments, Stories, 1-Min Song/Video & Friendly Reunion Reminder states
+  const [promptIdx, setPromptIdx] = useState(0);
+  const [mood, setMood] = useState("happy");
+  const [storyText, setStoryText] = useState("");
+  const [songTitle, setSongTitle] = useState("");
+  const [reunionSchedule, setReunionSchedule] = useState(
+    momentsData?.reunion_schedule || "Sundays 07:00 PM — Family Catch-Up Call"
+  );
+  const [reunionNote, setReunionNote] = useState("");
+  const [nudgeResult, setNudgeResult] = useState<{
+    shareText?: string;
+    mailtoUrl?: string;
+    telegramNotified?: number;
+  } | null>(null);
+  const [nudgeBusy, setNudgeBusy] = useState(false);
+  const [momentMediaFile, setMomentMediaFile] = useState<File | Blob | null>(null);
+  const [momentMediaName, setMomentMediaName] = useState("");
+  const [recordingMode, setRecordingMode] = useState<"audio" | "video" | null>(null);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [postingMoment, setPostingMoment] = useState(false);
+  const [momentNotice, setMomentNotice] = useState<string | null>(null);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+
+  const prompts = momentsData?.prompts?.length
+    ? momentsData.prompts
+    : [
+        "Write a short childhood memory about your kids or share how your day went today.",
+        "Aaj ka din kaisa raha? Apne bachchon ya family ke liye ek chhoti khushi ya aashirvaad likhein.",
+      ];
+  const activePrompt = prompts[promptIdx % prompts.length];
+
+  function stopMomentRecording() {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+    setRecordingMode(null);
+  }
+
+  async function startMomentRecording(kind: "audio" | "video") {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices) {
+      setMomentNotice("Browser recording unavailable — attach an audio or video file instead.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(
+        kind === "video" ? { audio: true, video: { facingMode: "user" } } : { audio: true }
+      );
+      const chunks: Blob[] = [];
+      const rec = new MediaRecorder(stream);
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      rec.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const mime = kind === "video" ? "video/webm" : "audio/webm";
+        const blob = new Blob(chunks, { type: mime });
+        setMomentMediaFile(blob);
+        setMomentMediaName(kind === "video" ? "family-1min-video.webm" : "family-1min-song.webm");
+      };
+      recorderRef.current = rec;
+      rec.start();
+      setRecordingMode(kind);
+      setRecordingSec(0);
+      recTimerRef.current = setInterval(() => {
+        setRecordingSec((prev) => {
+          if (prev >= 59) {
+            stopMomentRecording();
+            return 60;
+          }
+          return prev + 1;
+        });
+      }, 1000);
+    } catch {
+      setMomentNotice("Camera/Mic permission blocked — you can still write your story or upload a short clip!");
+    }
+  }
 
   const selectedMember =
     members.find((m) => m.care_profile_id === selectedProfileId) ?? members[0] ?? null;
@@ -519,6 +647,353 @@ export function FamilyTab({
               </div>
             ))}
           </div>
+          )}
+        </section>
+      )}
+
+      {/* Family Moments, Stories, 1-Min Song/Video & Friendly Reunion Reminders */}
+      {selectedMember && (
+        <section className="rounded-3xl border border-amber-200 bg-gradient-to-br from-amber-50/60 via-white to-rose-50/40 p-6 shadow-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <CalendarHeart className="h-5 w-5 text-amber-700" />
+                <h3 className="text-lg font-bold text-slate-900">
+                  Family Moments, Stories &amp; Reunion Reminders
+                </h3>
+              </div>
+              <p className="mt-1 text-sm text-slate-600">
+                Keep families close — share how today went, write a short story about your kids, or send a 1-minute song/video gesture.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPromptIdx((i) => i + 1)}
+              className="inline-flex min-h-[34px] items-center gap-1 rounded-xl border border-amber-300 bg-white px-3 text-xs font-bold text-amber-900 hover:bg-amber-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> New Prompt
+            </button>
+          </div>
+
+          <div className="mt-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-semibold text-amber-950">
+            💬 Prompt: {activePrompt}
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (postingMoment) return;
+              setPostingMoment(true);
+              setMomentNotice(null);
+              try {
+                const err = await onCreateMoment({
+                  care_profile_id: selectedMember.care_profile_id,
+                  mood,
+                  prompt_text: activePrompt,
+                  story_text: storyText.trim(),
+                  song_or_memory_title: songTitle.trim(),
+                  reunion_schedule: reunionSchedule.trim(),
+                  media_file: momentMediaFile || undefined,
+                  media_filename: momentMediaName || undefined,
+                });
+                if (err) {
+                  setMomentNotice(err);
+                } else {
+                  setStoryText("");
+                  setSongTitle("");
+                  setMomentMediaFile(null);
+                  setMomentMediaName("");
+                  setMomentNotice("Shared! Your family members in CareCircle can see, listen & reply.");
+                }
+              } finally {
+                setPostingMoment(false);
+              }
+            }}
+            className="mt-4 space-y-3"
+          >
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  ["happy", "😊 Happy Day"],
+                  ["grateful", "🙏 Grateful"],
+                  ["missing_family", "💛 Missing Family"],
+                  ["calm", "🌸 Peaceful"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setMood(id)}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                    mood === id
+                      ? "bg-amber-600 text-white shadow-2xs"
+                      : "border border-slate-300 bg-white text-slate-700 hover:bg-amber-50"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <textarea
+              rows={3}
+              value={storyText}
+              onChange={(e) => setStoryText(e.target.value)}
+              placeholder="Write a short memory about your kids, today's happy moment, or how you're feeling..."
+              className="w-full rounded-2xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400"
+            />
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <input
+                type="text"
+                value={songTitle}
+                onChange={(e) => setSongTitle(e.target.value)}
+                placeholder="Song, bhajan, or memory title (optional)"
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+              />
+              <div className="flex flex-wrap items-center gap-1.5">
+                {recordingMode ? (
+                  <button
+                    type="button"
+                    onClick={stopMomentRecording}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-rose-600 px-3 text-xs font-bold text-white"
+                  >
+                    <Square className="h-3.5 w-3.5" /> Stop ({recordingSec}s / 60s)
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void startMomentRecording("audio")}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                    >
+                      <Mic className="h-3.5 w-3.5 text-amber-700" /> 1-Min Song/Voice
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void startMomentRecording("video")}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                    >
+                      <Video className="h-3.5 w-3.5 text-rose-600" /> 1-Min Video
+                    </button>
+                    <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100">
+                      Attach Clip
+                      <input
+                        type="file"
+                        accept="audio/*,video/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) {
+                            setMomentMediaFile(f);
+                            setMomentMediaName(f.name);
+                          }
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {momentMediaName && (
+              <p className="text-xs font-semibold text-teal-800">
+                ✓ Clip ready to share: {momentMediaName}{" "}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMomentMediaFile(null);
+                    setMomentMediaName("");
+                  }}
+                  className="ml-2 text-rose-700 underline"
+                >
+                  Remove
+                </button>
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={postingMoment || (!storyText.trim() && !songTitle.trim() && !momentMediaFile)}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-amber-600 px-4 text-sm font-extrabold text-white hover:bg-amber-700 disabled:opacity-50"
+              >
+                <Sparkles className="h-4 w-4" />
+                {postingMoment ? "Sharing..." : "Share Moment with Family"}
+              </button>
+              {momentNotice && (
+                <p className="text-xs font-semibold text-teal-800">{momentNotice}</p>
+              )}
+            </div>
+          </form>
+
+          {/* Friendly Family Reunion Reminder Bar */}
+          <div className="mt-5 rounded-2xl border border-amber-200/80 bg-white p-3.5">
+            <p className="text-xs font-extrabold text-slate-900">
+              📞 Friendly Family Reunion / Catch-Up Reminder
+            </p>
+            <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={reunionSchedule}
+                onChange={(e) => setReunionSchedule(e.target.value)}
+                placeholder="e.g. Every Sunday 07:00 PM — Family Video / Chai Call"
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+              <input
+                type="text"
+                value={reunionNote}
+                onChange={(e) => setReunionNote(e.target.value)}
+                placeholder="Optional note (e.g. Missing you kids!)"
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+              <button
+                type="button"
+                disabled={nudgeBusy}
+                onClick={async () => {
+                  setNudgeBusy(true);
+                  try {
+                    const res = await onSendReunionNudge({
+                      care_profile_id: selectedMember.care_profile_id,
+                      reunion_schedule: reunionSchedule,
+                      custom_note: reunionNote,
+                    });
+                    if (res.ok) setNudgeResult(res);
+                  } finally {
+                    setNudgeBusy(false);
+                  }
+                }}
+                className="min-h-[38px] shrink-0 rounded-xl bg-teal-700 px-3.5 text-xs font-bold text-white hover:bg-teal-800 disabled:opacity-50"
+              >
+                {nudgeBusy ? "Sending..." : "Save & Nudge Family"}
+              </button>
+            </div>
+            {nudgeResult && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-teal-900">
+                <span className="font-semibold">
+                  ✓ Reunion reminder saved
+                  {nudgeResult.telegramNotified
+                    ? ` & pinged ${nudgeResult.telegramNotified} Telegram member(s)!`
+                    : "!"}
+                </span>
+                {nudgeResult.mailtoUrl && (
+                  <a
+                    href={nudgeResult.mailtoUrl}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 font-bold hover:bg-slate-100"
+                  >
+                    <Mail className="h-3 w-3" /> Send by Email
+                  </a>
+                )}
+                {nudgeResult.shareText && (
+                  <button
+                    type="button"
+                    onClick={() => navigator.clipboard?.writeText(nudgeResult.shareText || "")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 font-bold hover:bg-slate-100"
+                  >
+                    <Copy className="h-3 w-3" /> Copy Nudge
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Shared Moments Feed */}
+          {momentsData && momentsData.moments.length > 0 && (
+            <div className="mt-4 space-y-3">
+              {momentsData.moments.map((m) => (
+                <div key={m.id} className="rounded-2xl border border-slate-200 bg-white p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-bold text-slate-900">
+                        {m.author_name}{" "}
+                        <span className="ml-1.5 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                          {m.mood.replace("_", " ")}
+                        </span>
+                      </p>
+                      {m.song_or_memory_title && (
+                        <p className="mt-0.5 text-xs font-semibold text-teal-800">
+                          🎵 {m.song_or_memory_title}
+                        </p>
+                      )}
+                    </div>
+                    {(m.author_user_id === actorUserId || selectedMember.is_owner) && (
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteMoment(m.id)}
+                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete
+                      </button>
+                    )}
+                  </div>
+
+                  {m.story_text && (
+                    <p className="mt-2 whitespace-pre-wrap text-sm text-slate-800">{m.story_text}</p>
+                  )}
+
+                  {m.has_media && m.media_kind === "audio" && (
+                    <audio
+                      controls
+                      src={`/api/v1/family/moments/${m.id}/media?actor_user_id=${encodeURIComponent(actorUserId)}`}
+                      className="mt-2.5 w-full"
+                    />
+                  )}
+                  {m.has_media && m.media_kind === "video" && (
+                    <video
+                      controls
+                      src={`/api/v1/family/moments/${m.id}/media?actor_user_id=${encodeURIComponent(actorUserId)}`}
+                      className="mt-2.5 max-h-64 w-full rounded-xl bg-black"
+                    />
+                  )}
+
+                  {m.reactions.length > 0 && (
+                    <div className="mt-3 space-y-1 border-t border-slate-100 pt-2">
+                      {m.reactions.map((r) => (
+                        <p key={r.id} className="text-xs text-slate-700">
+                          <strong className="text-slate-900">{r.author_name}:</strong> {r.message}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                    {["❤️ Love you!", "📞 Calling soon!", "😊 Made my day!"].map((quick) => (
+                      <button
+                        key={quick}
+                        type="button"
+                        onClick={() => void onReactMoment(m.id, quick)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-900 hover:bg-rose-100"
+                      >
+                        <Heart className="h-3 w-3" /> {quick}
+                      </button>
+                    ))}
+                    <input
+                      type="text"
+                      value={replyDrafts[m.id] || ""}
+                      onChange={(e) =>
+                        setReplyDrafts((prev) => ({ ...prev, [m.id]: e.target.value }))
+                      }
+                      placeholder="Write a warm reply..."
+                      className="min-w-0 flex-1 rounded-xl border border-slate-300 px-2.5 py-1 text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={!(replyDrafts[m.id] || "").trim()}
+                      onClick={async () => {
+                        const text = (replyDrafts[m.id] || "").trim();
+                        if (!text) return;
+                        await onReactMoment(m.id, text);
+                        setReplyDrafts((prev) => ({ ...prev, [m.id]: "" }));
+                      }}
+                      className="inline-flex items-center gap-1 rounded-xl bg-teal-700 px-2.5 py-1 text-xs font-bold text-white disabled:opacity-40"
+                    >
+                      <Send className="h-3 w-3" /> Reply
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </section>
       )}
