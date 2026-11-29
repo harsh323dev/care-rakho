@@ -16,6 +16,7 @@ import {
   Pill,
   Share2,
   ShieldCheck,
+  Sparkles,
   Unlink,
   Users,
 } from "lucide-react";
@@ -25,6 +26,7 @@ import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
 import { Modal } from "@/components/Modal";
 import { VoiceTab } from "@/components/VoiceTab";
+import { useFlagsmith } from "@/lib/useFlagsmith";
 import {
   shareCareRakhoInvite,
   showCareNotification,
@@ -79,6 +81,8 @@ export function CareRakhoApp() {
   const [savingName, setSavingName] = useState(false);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [shareNotice, setShareNotice] = useState<string | null>(null);
+  const [demoModalOpen, setDemoModalOpen] = useState(false);
+  const { flags: featureFlags } = useFlagsmith();
   const [activeCareCall, setActiveCareCall] = useState<{
     active: boolean;
     script: string;
@@ -1224,6 +1228,21 @@ export function CareRakhoApp() {
           </div>
 
           <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
+            {/* Flagsmith Feature Flag: show_demo_button */}
+            {featureFlags.show_demo_button?.enabled && (
+              <button
+                type="button"
+                id="flagsmith-demo-button"
+                data-testid="flagsmith-demo-button"
+                onClick={() => setDemoModalOpen(true)}
+                title="Flagsmith Feature Flag: show_demo_button"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-amber-300 bg-gradient-to-r from-amber-50 to-orange-50 px-3 text-xs font-bold text-amber-900 shadow-xs transition hover:from-amber-100 hover:to-orange-100"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-amber-600 animate-pulse" />
+                <span>Demo Mode</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => void handleShareApp()}
@@ -2024,6 +2043,45 @@ export function CareRakhoApp() {
               </div>
             )}
           </div>
+        </div>
+      </Modal>
+
+      {/* Flagsmith show_demo_button Interactive Walkthrough Modal */}
+      <Modal open={demoModalOpen} onClose={() => setDemoModalOpen(false)}>
+        <div className="flex flex-col space-y-3 pr-6">
+          <div className="flex items-center gap-2.5 text-amber-800">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-100 text-amber-800">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-xl font-extrabold text-slate-900">
+                CareRakho Demo Mode ⚡
+              </h2>
+              <p className="text-xs text-slate-500">
+                Powered by Flagsmith feature flag: <code className="font-mono text-teal-700">show_demo_button</code>
+              </p>
+            </div>
+          </div>
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs text-slate-700 space-y-2">
+            <p className="font-semibold text-slate-900">
+              Flagsmith Feature Flag is Evaluated &amp; Active!
+            </p>
+            <p>
+              This button and modal are gated behind the Flagsmith feature toggle <code className="font-mono bg-white px-1 py-0.5 rounded border">show_demo_button</code> in environment <code className="font-mono bg-white px-1 py-0.5 rounded border">AzqdETgWUj9MFmw77XHJg8</code>.
+            </p>
+            <div className="rounded-lg bg-white p-2.5 border border-amber-200/80 font-mono text-[11px] space-y-1">
+              <div>Environment ID: AzqdETgWUj9MFmw77XHJg8</div>
+              <div>Flag: show_demo_button</div>
+              <div>Status: {featureFlags.show_demo_button?.enabled ? "ENABLED" : "DISABLED"}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDemoModalOpen(false)}
+            className="w-full rounded-xl bg-teal-700 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-teal-800"
+          >
+            Close Demo Info
+          </button>
         </div>
       </Modal>
     </div>

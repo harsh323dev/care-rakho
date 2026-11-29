@@ -49,6 +49,7 @@ FLAG_VOICE_FIRST_ONBOARDING = "voice_first_onboarding"
 FLAG_TELEGRAM_BOT_BANNER = "telegram_bot_banner_enabled"
 FLAG_FAMILY_REUNION_NUDGE = "family_reunion_nudge_enabled"
 FLAG_CARETAKER_INVITE_MULTICHANNEL = "caretaker_invite_multichannel"
+FLAG_SHOW_DEMO_BUTTON = "show_demo_button"
 
 # A/B experiment multivariate values
 VARIANT_CONTROL = "control"
@@ -62,6 +63,7 @@ _SAFE_DEFAULTS: dict[str, Any] = {
     FLAG_TELEGRAM_BOT_BANNER: True,
     FLAG_FAMILY_REUNION_NUDGE: True,
     FLAG_CARETAKER_INVITE_MULTICHANNEL: True,
+    FLAG_SHOW_DEMO_BUTTON: False,
 }
 
 # ---------------------------------------------------------------------------
@@ -80,7 +82,10 @@ def _init_sdk() -> None:
         if _flagsmith_client is not None:
             return  # Already initialised
 
-        server_key = os.getenv("FLAGSMITH_SERVER_KEY", "").strip()
+        server_key = (
+            os.getenv("FLAGSMITH_SERVER_KEY", "").strip()
+            or os.getenv("FLAGSMITH_ENVIRONMENT_KEY", "").strip()
+        )
         api_url = os.getenv("FLAGSMITH_API_URL", "https://edge.api.flagsmith.com/api/v1/").strip()
 
         if not server_key:

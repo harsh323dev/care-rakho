@@ -9,6 +9,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@flagsmith/flagsmith": "^12.6.0",
+    "flagsmith": "^10.0.0",
     "lucide-react": "^1.81.0",
     "next": "^15.5.29",
     "react": "^19.1.10",

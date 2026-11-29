@@ -16,10 +16,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import flagsmith from "@flagsmith/flagsmith";
 
 export type FlagState = {
   enabled: boolean;
-  value: string | boolean | null;
+  value: string | number | boolean | null;
 };
 
 export type AllFlags = {
@@ -28,7 +29,11 @@ export type AllFlags = {
   telegram_bot_banner_enabled?: FlagState;
   family_reunion_nudge_enabled?: FlagState;
   caretaker_invite_multichannel?: FlagState;
+  show_demo_button?: FlagState;
 };
+
+const FLAGSMITH_ENV_KEY =
+  process.env.NEXT_PUBLIC_FLAGSMITH_ENVIRONMENT_KEY || "AzqdETgWUj9MFmw77XHJg8";
 
 // Safe defaults — identical to backend _SAFE_DEFAULTS
 const SAFE_DEFAULTS: AllFlags = {
@@ -37,6 +42,7 @@ const SAFE_DEFAULTS: AllFlags = {
   telegram_bot_banner_enabled: { enabled: true, value: true },
   family_reunion_nudge_enabled: { enabled: true, value: true },
   caretaker_invite_multichannel: { enabled: true, value: true },
+  show_demo_button: { enabled: false, value: false },
 };
 
 type FlagsmithState = {
@@ -78,6 +84,40 @@ export function useFlagsmith(sessionId?: string): FlagsmithState {
     if (fetchedRef.current) return;
     fetchedRef.current = true;
 
+    // 1. Direct official client SDK evaluation in browser
+    if (typeof window !== "undefined") {
+      try {
+        await flagsmith.init({
+          environmentID: FLAGSMITH_ENV_KEY,
+          onChange: () => {
+            const showDemo = flagsmith.hasFeature("show_demo_button");
+            const showDemoVal = flagsmith.getValue("show_demo_button");
+            setState((prev) => ({
+              ...prev,
+              flags: {
+                ...prev.flags,
+                show_demo_button: { enabled: showDemo, value: showDemoVal },
+              },
+              sdkAvailable: true,
+            }));
+          },
+        });
+        const showDemo = flagsmith.hasFeature("show_demo_button");
+        const showDemoVal = flagsmith.getValue("show_demo_button");
+        setState((prev) => ({
+          ...prev,
+          flags: {
+            ...prev.flags,
+            show_demo_button: { enabled: showDemo, value: showDemoVal },
+          },
+          sdkAvailable: true,
+        }));
+      } catch (err) {
+        console.warn("[Flagsmith SDK] Client init failed, using API/defaults fallback:", err);
+      }
+    }
+
+    // 2. Also fetch backend flags for unified server-side flags
     try {
       const res = await fetch(
         `/api/v1/flags?session_id=${encodeURIComponent(resolvedId)}`
@@ -88,20 +128,20 @@ export function useFlagsmith(sessionId?: string): FlagsmithState {
       const variantValue = flags.voice_first_onboarding?.value;
       const variant: "control" | "treatment" =
         variantValue === "treatment" ? "treatment" : "control";
-      setState({
-        flags,
+      setState((prev) => ({
+        flags: {
+          ...prev.flags,
+          ...flags,
+        },
         variant,
         loading: false,
-        sdkAvailable: Boolean(data.sdk?.sdk_available),
-      });
+        sdkAvailable: Boolean(data.sdk?.sdk_available) || prev.sdkAvailable,
+      }));
     } catch {
-      // Network error or backend unavailable — use safe defaults silently
-      setState({
-        flags: SAFE_DEFAULTS,
-        variant: "control",
+      setState((prev) => ({
+        ...prev,
         loading: false,
-        sdkAvailable: false,
-      });
+      }));
     }
   }, [resolvedId]);
 

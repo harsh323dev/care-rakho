@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     ollama_model: str = "gemma3:1b"
 
     # Flagsmith feature flags (optional — zero-key safe defaults apply without this)
-    flagsmith_server_key: str = ""
+    flagsmith_server_key: str = "AzqdETgWUj9MFmw77XHJg8"
     flagsmith_api_url: str = "https://edge.api.flagsmith.com/api/v1/"
 
     # Optional messaging & voice-call channels (zero-key simulator works without these)
