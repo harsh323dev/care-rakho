@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     ollama_base_url: str = ""
     ollama_model: str = "gemma3:1b"
 
+    # Flagsmith feature flags (optional — zero-key safe defaults apply without this)
+    flagsmith_server_key: str = ""
+    flagsmith_api_url: str = "https://edge.api.flagsmith.com/api/v1/"
+
     # Optional messaging & voice-call channels (zero-key simulator works without these)
     telegram_bot_token: str = ""
     telegram_bot_username: str = ""

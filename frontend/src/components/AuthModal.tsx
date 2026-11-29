@@ -1,17 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   MessageSquare,
+  Mic,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { Modal } from "@/components/Modal";
 import type { AppLanguage } from "@/lib/types";
+import { trackConversion, trackExposure, useFlagsmith } from "@/lib/useFlagsmith";
 
 interface AuthPanelProps {
   defaultLanguage: AppLanguage;
@@ -57,6 +59,29 @@ export function AuthPanel({
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // -------------------------------------------------------------------------
+  // Flagsmith A/B experiment — voice_first_onboarding
+  // Fetches the user's assigned variant (control/treatment) from the backend.
+  // The variant is stable per anonymous session ID.
+  // SAFETY: variant only controls non-critical UI presentation (tab order,
+  // welcome copy).  Auth, CareSafe, and consent logic are unaffected.
+  // -------------------------------------------------------------------------
+  const { variant, flags, loading: flagsLoading } = useFlagsmith();
+  const isVoiceFirst = variant === "treatment";
+  const exposureTracked = useRef(false);
+
+  // Track exposure once per session when the component mounts and variant resolves
+  useEffect(() => {
+    if (!flagsLoading && !exposureTracked.current) {
+      exposureTracked.current = true;
+      const sessionId =
+        typeof window !== "undefined"
+          ? sessionStorage.getItem("cr_anon_session_id") ?? "unknown"
+          : "ssr";
+      trackExposure(sessionId, variant).catch(() => {});
+    }
+  }, [flagsLoading, variant]);
 
   function switchMode(next: "pin" | "register" | "login" | "forgot") {
     setMode(next);
@@ -216,6 +241,11 @@ export function AuthPanel({
         return;
       }
       await onAuthenticated(data.token, data.user);
+      // Track A/B experiment conversion — user completed onboarding/login
+      if (typeof window !== "undefined") {
+        const sessionId = sessionStorage.getItem("cr_anon_session_id") ?? "unknown";
+        trackConversion(sessionId).catch(() => {});
+      }
       onClose?.();
     } finally {
       setSubmitting(false);
@@ -245,18 +275,30 @@ export function AuthPanel({
           <div>
             <h2 className="text-xl font-extrabold tracking-tight text-slate-900">
               {mode === "pin"
-                ? "Quick Telegram Login"
+                ? isVoiceFirst
+                  ? "🎙️ Voice-First Quick Start"
+                  : "Quick Telegram Login"
                 : mode === "register"
-                  ? "Create CareRakho Account"
+                  ? isVoiceFirst
+                    ? "🎙️ Set Up Your Voice Companion"
+                    : "Create CareRakho Account"
                   : mode === "login"
                     ? "Email & Password Sign In"
                     : "Forgot / Reset Password"}
             </h2>
             <p className="text-xs text-slate-500">
               {mode === "pin"
-                ? "Type 'LOGIN' in CareRakho Telegram Bot → enter your 6-digit PIN or tap the bot link."
+                ? isVoiceFirst
+                  ? "Voice-first care starts here — connect your Telegram bot and speak naturally."
+                  : "Type 'LOGIN' in CareRakho Telegram Bot → enter your 6-digit PIN or tap the bot link."
                 : "Private, PIN-protected family health records."}
             </p>
+            {/* A/B experiment badge — visible only in treatment */}
+            {isVoiceFirst && !flagsLoading && (
+              <span className="mt-1 inline-flex items-center gap-1 rounded-full bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-teal-700 ring-1 ring-teal-200">
+                <Mic className="h-2.5 w-2.5" /> Voice-First Mode
+              </span>
+            )}
           </div>
         </div>
       </div>

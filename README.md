@@ -33,4 +33,125 @@ docker compose up --build
 cd backend
 pip install -e ".[dev]"
 pytest tests -v
+# 54 tests: 27 original + 27 Flagsmith integration tests
+```
+
+---
+
+## 🚩 Flagsmith Feature Flags — WeMakeDevs Toggle Wars Hackathon
+
+Branch: `feat/flagsmith-integration`
+
+### Setup
+
+1. **Get a Flagsmith account** at https://app.flagsmith.com (free tier is sufficient).
+2. Create a **Project** named `CareRakho` and an **Environment** named `development`.
+3. Copy your **Server-side SDK key** (Environments → Keys → Server-side).
+4. Add to your `.env`:
+   ```
+   FLAGSMITH_SERVER_KEY=ser.your_server_side_key_here
+   FLAGSMITH_API_URL=https://edge.api.flagsmith.com/api/v1/
+   ```
+
+### Environment Variables
+
+| Variable | Required | Description |
+|---|---|---|
+| `FLAGSMITH_SERVER_KEY` | Optional | Server-side SDK key. Leave empty to use safe defaults. |
+| `FLAGSMITH_API_URL` | Optional | Override for self-hosted Flagsmith. |
+
+> **Security:** `FLAGSMITH_SERVER_KEY` is a **server-side secret**. It is never exposed to browsers or included in client builds.
+
+### Defined Feature Flags
+
+Create these flags in your Flagsmith dashboard (all boolean unless noted):
+
+| Flag Name | Type | Default | Description |
+|---|---|---|---|
+| `daily_connect_panel_enabled` | Boolean | `true` | Show Daily Brain Booster & Family Connect panel |
+| `voice_first_onboarding` | **Multivariate** | `control` | A/B experiment (see below) |
+| `telegram_bot_banner_enabled` | Boolean | `true` | Show Telegram deeplink banner on login |
+| `family_reunion_nudge_enabled` | Boolean | `true` | Enable Family Reunion Story nudge |
+| `caretaker_invite_multichannel` | Boolean | `true` | WhatsApp/Telegram/SMS invite links |
+
+> **Safety invariant:** Medication safety (CareSafe), emergency escalations, authentication, and consent enforcement are **never** placed behind feature flags.
+
+### A/B Experiment: `voice_first_onboarding`
+
+#### Hypothesis
+> Elderly users assigned to the **voice-first onboarding flow** (`treatment`) will complete their first care profile setup at a significantly higher rate than those shown the classic tab-based onboarding (`control`), because large-text voice prompts reduce friction for low-digital-literacy users.
+
+#### Flagsmith Setup (Multivariate)
+1. Create flag `voice_first_onboarding` → type **Multivariate**.
+2. Add two variants:
+   - `control` — 50% weight (classic tab-based onboarding)
+   - `treatment` — 50% weight (voice-first with 🎙️ badge and adapted copy)
+3. Enable the flag and deploy.
+
+#### How It Works
+- **Stable allocation:** Each browser session gets a random UUID stored in `sessionStorage` → SHA-256 hashed → passed to Flagsmith as an anonymous identity. Same session always gets the same variant.
+- **No PII transmitted:** Only the SHA-256 hash is sent to Flagsmith. No names, emails, medical records, or phone numbers.
+- **Exposure tracking:** `POST /api/v1/flags/experiment/exposure` fires once per session when the onboarding UI renders.
+- **Conversion metric:** `POST /api/v1/flags/experiment/conversion` with `metric=onboarding_completed` fires when the user authenticates successfully.
+
+#### API Endpoints
+
+```
+GET  /api/v1/flags                                 → all flags + sdk status
+GET  /api/v1/flags/{flag_name}                     → single flag state
+GET  /api/v1/flags/experiment/onboarding-variant   → variant for a session
+POST /api/v1/flags/experiment/exposure             → record variant exposure
+POST /api/v1/flags/experiment/conversion           → record conversion event
+```
+
+#### Architecture Diagram
+
+```
+Browser (anonymous sessionId) ──▶ /api/v1/flags/experiment/onboarding-variant
+                                            │
+                              SHA-256 hash the sessionId
+                                            │
+                                   Flagsmith SDK (server-side)
+                                            │
+                              Returns: "control" or "treatment"
+                                            │
+                              Backend returns variant to browser
+                                            │
+         ┌──────────────────────────────────┴────────────────────────────────┐
+         │  control                                              treatment     │
+         │  Classic tab-based AuthPanel                 🎙️ Voice-First Auth  │
+         │  "Quick Telegram Login"                 "Voice-First Quick Start"  │
+         └──────────────────────────────────┬────────────────────────────────┘
+                                            │
+                              On auth success → track conversion
+```
+
+### Synthetic Traffic Script
+
+For hackathon demonstration purposes only. All data is explicitly labelled `[SYNTHETIC]`.
+
+```bash
+# Dry run (prints requests without sending)
+python scripts/synthetic_traffic.py --sessions 200 --dry-run
+
+# Against local dev server
+python scripts/synthetic_traffic.py --base-url http://localhost:8000 --sessions 200
+
+# Against staging
+python scripts/synthetic_traffic.py --base-url https://care-rakho.onrender.com --sessions 200
+```
+
+⚠️ **The synthetic traffic script generates SIMULATED data only. It does not represent real user behaviour.**
+
+### Live Feature Toggle Demo
+
+```bash
+# 1. See current flag states
+curl http://localhost:8000/api/v1/flags
+
+# 2. Get variant for a specific session
+curl "http://localhost:8000/api/v1/flags/experiment/onboarding-variant?session_id=demo-123"
+
+# 3. Toggle daily_connect_panel_enabled OFF in Flagsmith dashboard → instantly reflects:
+curl "http://localhost:8000/api/v1/flags/daily_connect_panel_enabled"
 ```
