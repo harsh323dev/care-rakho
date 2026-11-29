@@ -87,31 +87,33 @@ export function useFlagsmith(sessionId?: string): FlagsmithState {
     // 1. Direct official client SDK evaluation in browser
     if (typeof window !== "undefined") {
       try {
+        const applyClientFlags = () => {
+          const showDemo = flagsmith.hasFeature("show_demo_button");
+          const showDemoVal = flagsmith.getValue("show_demo_button");
+          const voiceVal = flagsmith.getValue("voice_first_onboarding");
+          const voiceEnabled = flagsmith.hasFeature("voice_first_onboarding");
+          const clientVariant: "control" | "treatment" =
+            voiceEnabled && voiceVal === "treatment" ? "treatment" : "control";
+          setState((prev) => ({
+            ...prev,
+            flags: {
+              ...prev.flags,
+              show_demo_button: { enabled: showDemo, value: showDemoVal },
+              voice_first_onboarding: {
+                enabled: voiceEnabled,
+                value: voiceVal ?? "control",
+              },
+            },
+            variant: clientVariant,
+            sdkAvailable: true,
+          }));
+        };
         await flagsmith.init({
           environmentID: FLAGSMITH_ENV_KEY,
-          onChange: () => {
-            const showDemo = flagsmith.hasFeature("show_demo_button");
-            const showDemoVal = flagsmith.getValue("show_demo_button");
-            setState((prev) => ({
-              ...prev,
-              flags: {
-                ...prev.flags,
-                show_demo_button: { enabled: showDemo, value: showDemoVal },
-              },
-              sdkAvailable: true,
-            }));
-          },
+          identity: resolvedId,
+          onChange: applyClientFlags,
         });
-        const showDemo = flagsmith.hasFeature("show_demo_button");
-        const showDemoVal = flagsmith.getValue("show_demo_button");
-        setState((prev) => ({
-          ...prev,
-          flags: {
-            ...prev.flags,
-            show_demo_button: { enabled: showDemo, value: showDemoVal },
-          },
-          sdkAvailable: true,
-        }));
+        applyClientFlags();
       } catch (err) {
         console.warn("[Flagsmith SDK] Client init failed, using API/defaults fallback:", err);
       }
@@ -128,15 +130,20 @@ export function useFlagsmith(sessionId?: string): FlagsmithState {
       const variantValue = flags.voice_first_onboarding?.value;
       const variant: "control" | "treatment" =
         variantValue === "treatment" ? "treatment" : "control";
-      setState((prev) => ({
-        flags: {
-          ...prev.flags,
-          ...flags,
-        },
-        variant,
-        loading: false,
-        sdkAvailable: Boolean(data.sdk?.sdk_available) || prev.sdkAvailable,
-      }));
+      setState((prev) => {
+        const mergedFlags = data.sdk?.sdk_available
+          ? { ...prev.flags, ...flags }
+          : { ...flags, ...prev.flags };
+        const effectiveVariantValue = mergedFlags.voice_first_onboarding?.value;
+        const effectiveVariant: "control" | "treatment" =
+          effectiveVariantValue === "treatment" ? "treatment" : variant;
+        return {
+          flags: mergedFlags,
+          variant: effectiveVariant,
+          loading: false,
+          sdkAvailable: Boolean(data.sdk?.sdk_available) || prev.sdkAvailable,
+        };
+      });
     } catch {
       setState((prev) => ({
         ...prev,

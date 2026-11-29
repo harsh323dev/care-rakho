@@ -82,10 +82,14 @@ def _init_sdk() -> None:
         if _flagsmith_client is not None:
             return  # Already initialised
 
-        server_key = (
-            os.getenv("FLAGSMITH_SERVER_KEY", "").strip()
-            or os.getenv("FLAGSMITH_ENVIRONMENT_KEY", "").strip()
-        )
+        if "FLAGSMITH_SERVER_KEY" in os.environ:
+            server_key = os.getenv("FLAGSMITH_SERVER_KEY", "").strip()
+        elif "FLAGSMITH_ENVIRONMENT_KEY" in os.environ:
+            server_key = os.getenv("FLAGSMITH_ENVIRONMENT_KEY", "").strip()
+        else:
+            from app.core.config import get_settings  # noqa: PLC0415
+
+            server_key = get_settings().flagsmith_server_key.strip()
         api_url = os.getenv("FLAGSMITH_API_URL", "https://edge.api.flagsmith.com/api/v1/").strip()
 
         if not server_key:
@@ -277,9 +281,17 @@ def track_conversion(flag_name: str, metric: str, identity_id: str) -> None:
 def sdk_status() -> dict[str, Any]:
     """Return non-secret SDK readiness information for the system status endpoint."""
     _init_sdk()
+    if "FLAGSMITH_SERVER_KEY" in os.environ:
+        has_key = bool(os.getenv("FLAGSMITH_SERVER_KEY", "").strip())
+    elif "FLAGSMITH_ENVIRONMENT_KEY" in os.environ:
+        has_key = bool(os.getenv("FLAGSMITH_ENVIRONMENT_KEY", "").strip())
+    else:
+        from app.core.config import get_settings  # noqa: PLC0415
+
+        has_key = bool(get_settings().flagsmith_server_key.strip())
     return {
         "sdk_available": _sdk_available,
         "api_url": os.getenv("FLAGSMITH_API_URL", "https://edge.api.flagsmith.com/api/v1/"),
-        "environment_key_set": bool(os.getenv("FLAGSMITH_SERVER_KEY", "").strip()),
+        "environment_key_set": has_key,
         "flags_defined": list(_SAFE_DEFAULTS.keys()),
     }
