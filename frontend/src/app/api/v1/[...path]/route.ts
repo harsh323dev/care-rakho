@@ -38,7 +38,8 @@ async function proxyRequest(
     if (upstreamType) {
       responseHeaders.set("content-type", upstreamType);
     }
-    return new NextResponse(body, {
+    const nullBody = upstream.status === 204 || upstream.status === 205 || upstream.status === 304;
+    return new NextResponse(nullBody ? null : body, {
       status: upstream.status,
       headers: responseHeaders,
     });
