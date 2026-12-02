@@ -2,13 +2,15 @@
 
 from datetime import UTC, date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit_log
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.security import resolve_actor_user_id
 from app.db.models import (
     CareProfile,
     DoseEvent,
@@ -42,12 +44,15 @@ class SymptomReportRequest(BaseModel):
 @router.get("/profiles/{care_profile_id}/today")
 async def get_today_care_view(
     care_profile_id: str,
-    actor_user_id: str = Query(...),
+    request: Request,
+    actor_user_id: str = Query(default=""),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Return today's scheduled/logged doses, active medicines, and active safety alerts."""
+    resolved_actor = resolve_actor_user_id(request, settings, actor_user_id)
     profile = await assert_profile_access(
-        db, actor_user_id, care_profile_id, required_permission="can_view_adherence"
+        db, resolved_actor, care_profile_id, required_permission="can_view_adherence"
     )
     today = date.today()
     regimens = list(
@@ -149,15 +154,18 @@ async def get_today_care_view(
 async def log_dose_event(
     dose_event_id: str,
     payload: DoseLogRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Update dose adherence state strictly; ambiguous input never confirms intake."""
+    resolved_actor = resolve_actor_user_id(request, settings, payload.actor_user_id)
     dose = await db.get(DoseEvent, dose_event_id)
     if dose is None:
         raise HTTPException(status_code=404, detail="Dose event not found.")
 
     await assert_profile_access(
-        db, payload.actor_user_id, dose.care_profile_id, required_permission="can_view_adherence"
+        db, resolved_actor, dose.care_profile_id, required_permission="can_view_adherence"
     )
 
     try:
@@ -196,7 +204,7 @@ async def log_dose_event(
         )
         for al in open_alerts:
             al.is_acknowledged = True
-            al.acknowledged_by_user_id = payload.actor_user_id
+            al.acknowledged_by_user_id = resolved_actor
 
     if next_status == "reported_missed" and regimen is not None:
         db.add(
@@ -219,7 +227,7 @@ async def log_dose_event(
 
     await record_audit_log(
         db,
-        actor_user_id=payload.actor_user_id,
+        actor_user_id=resolved_actor,
         care_profile_id=dose.care_profile_id,
         action="dose_logged",
         resource_type="dose_event",
@@ -234,11 +242,14 @@ async def log_dose_event(
 async def report_symptom(
     care_profile_id: str,
     payload: SymptomReportRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Record symptom and immediately emit CareSafe urgent alert when red flags match."""
+    resolved_actor = resolve_actor_user_id(request, settings, payload.actor_user_id)
     profile: CareProfile = await assert_profile_access(
-        db, payload.actor_user_id, care_profile_id, required_permission="can_receive_alerts"
+        db, resolved_actor, care_profile_id, required_permission="can_receive_alerts"
     )
     is_red_flag, reasons, finding = evaluate_symptom_red_flags(payload.raw_text)
 
@@ -275,7 +286,7 @@ async def report_symptom(
 
     await record_audit_log(
         db,
-        actor_user_id=payload.actor_user_id,
+        actor_user_id=resolved_actor,
         care_profile_id=care_profile_id,
         action="symptom_logged",
         resource_type="symptom_log",

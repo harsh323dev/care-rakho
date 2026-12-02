@@ -25,6 +25,8 @@ from app.modules.carerx.router import router as carerx_router
 from app.modules.channels.escalation import evaluate_due_escalations
 from app.modules.channels.router import _place_twilio_voice_call
 from app.modules.channels.router import router as channels_router
+from app.modules.clinic.router import router as clinic_router
+from app.modules.demo.router import router as demo_router
 from app.modules.flags.router import router as flags_router
 from app.modules.voice.router import router as voice_router
 
@@ -113,6 +115,8 @@ def create_app() -> FastAPI:
     application.include_router(voice_router)
     application.include_router(carememory_router)
     application.include_router(channels_router)
+    application.include_router(clinic_router)
+    application.include_router(demo_router)
     application.include_router(flags_router)
 
     @application.get("/healthz", tags=["system"])
