@@ -155,3 +155,14 @@ curl "http://localhost:8000/api/v1/flags/experiment/onboarding-variant?session_i
 # 3. Toggle daily_connect_panel_enabled OFF in Flagsmith dashboard → instantly reflects:
 curl "http://localhost:8000/api/v1/flags/daily_connect_panel_enabled"
 ```
+
+---
+
+## Care Continuity MVP (`feat/care-continuity-mvp`)
+
+Post-visit continuity workflow for Indian clinics, older-adult patients over ordinary phones (Hindi/Hinglish), and patient-authorized family caregivers:
+
+- **No-Login Sample Patient Walkthrough (`/`):** Opens directly with an isolated fictional sample flow (**Kanta Devi, 67** via `/api/v1/demo/*`), separate from Flagsmith and unable to read or modify real accounts: Hindi/Hinglish one-question-at-a-time phone call (`replay`, keypad `1/2/3/9`, strict `"Haan, abhi leni hai"` pending rule, read-back confirmation) → **Clinic Inbox** (`schedule callback` / `doctor reply`) → **Versioned Instructions** (`v1`, `v2`) & **Redacted Reception View**.
+- **Clinic Portal Tab (`Clinic Portal`):** Authenticated multi-tenant workspace (`/api/v1/clinic/*`) with doctor dashboard search/queue, 30-second patient summary & longitudinal timeline, append-only versioned instructions, least-privilege `reception` redaction, and patient/caregiver follow-up questions.
+- **Security, Refill Schema & Roadmap:** Full threat model, negative test coverage (`backend/tests/test_security_and_continuity.py`), Next Milestone refill tracking schema/helper (`app/modules/carerx/refill_plan.py`), and production blockers (e.g., replacing the local rate limiter with Redis) are documented in [docs/CARE_CONTINUITY_SECURITY_AND_ROADMAP.md](docs/CARE_CONTINUITY_SECURITY_AND_ROADMAP.md).
+
