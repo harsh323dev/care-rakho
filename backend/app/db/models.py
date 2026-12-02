@@ -450,4 +450,243 @@ class FamilyMoment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class Clinic(Base):
+    """Multi-tenant clinic workspace for post-visit follow-up continuity."""
+
+    __tablename__ = "clinics"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    phone: Mapped[str] = mapped_column(String(40), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ClinicMembership(Base):
+    """Tenant-scoped role membership for doctor, clinic staff, or reception."""
+
+    __tablename__ = "clinic_memberships"
+    __table_args__ = (
+        UniqueConstraint("clinic_id", "user_id", name="uq_clinic_member_user"),
+        CheckConstraint("role IN ('doctor', 'staff', 'reception')", name="ck_clinic_role"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    clinic_id: Mapped[str] = mapped_column(
+        ForeignKey("clinics.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(24), default="staff")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ClinicPatientAssignment(Base):
+    """Explicit patient assignment binding a CareProfile to a Clinic and supervising doctor."""
+
+    __tablename__ = "clinic_patient_assignments"
+    __table_args__ = (
+        UniqueConstraint("clinic_id", "care_profile_id", name="uq_clinic_patient"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    clinic_id: Mapped[str] = mapped_column(
+        ForeignKey("clinics.id", ondelete="CASCADE"), index=True
+    )
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    assigned_doctor_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    recent_visit_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    visit_reason: Mapped[str] = mapped_column(String(160), default="Post-visit follow-up")
+    callback_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_contact_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ClinicianInstruction(Base):
+    """Append-only versioned clinician-approved instructions (never silently overwritten)."""
+
+    __tablename__ = "clinician_instructions"
+    __table_args__ = (
+        CheckConstraint(
+            "verification_status IN ('verified', 'superseded')",
+            name="ck_instruction_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    clinic_id: Mapped[str] = mapped_column(
+        ForeignKey("clinics.id", ondelete="CASCADE"), index=True
+    )
+    prescription_id: Mapped[str | None] = mapped_column(
+        ForeignKey("prescriptions.id", ondelete="SET NULL"), nullable=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    supersedes_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    title: Mapped[str] = mapped_column(String(160))
+    instruction_text: Mapped[str] = mapped_column(Text)
+    diet_notes: Mapped[str] = mapped_column(Text, default="")
+    change_summary: Mapped[str] = mapped_column(String(255), default="Initial clinician plan")
+    author_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    author_name: Mapped[str] = mapped_column(String(120))
+    author_role: Mapped[str] = mapped_column(String(32), default="doctor")
+    source: Mapped[str] = mapped_column(String(48), default="clinician_approved")
+    verification_status: Mapped[str] = mapped_column(String(24), default="verified")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class CareInboxItem(Base):
+    """Clinic inbox item connecting patient/caregiver questions and call-triggered callbacks."""
+
+    __tablename__ = "care_inbox_items"
+    __table_args__ = (
+        CheckConstraint(
+            "category IN ('question', 'callback', 'unresolved_call', 'safety_follow_up')",
+            name="ck_inbox_category",
+        ),
+        CheckConstraint(
+            "status IN ('open', 'scheduled', 'in_progress', 'closed')",
+            name="ck_inbox_status",
+        ),
+        CheckConstraint(
+            "priority IN ('urgent', 'callback_due', 'no_contact', 'needs_reply', 'normal')",
+            name="ck_inbox_priority",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    clinic_id: Mapped[str] = mapped_column(
+        ForeignKey("clinics.id", ondelete="CASCADE"), index=True
+    )
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    created_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    created_by_role: Mapped[str] = mapped_column(String(32), default="patient")
+    category: Mapped[str] = mapped_column(String(32), default="question")
+    status: Mapped[str] = mapped_column(String(24), default="open", index=True)
+    priority: Mapped[str] = mapped_column(String(24), default="needs_reply")
+    assigned_user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    assigned_role: Mapped[str] = mapped_column(String(24), default="doctor")
+    expected_response_window: Mapped[str] = mapped_column(
+        String(120), default="Next OPD slot / within 1 clinic business day (Not 24/7)"
+    )
+    callback_scheduled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    subject: Mapped[str] = mapped_column(String(160), default="Post-visit follow-up")
+    patient_message: Mapped[str] = mapped_column(Text, default="")
+    routing_note: Mapped[str] = mapped_column(String(255), default="")
+    clinician_reply: Mapped[str] = mapped_column(Text, default="")
+    reply_author_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reply_verified_by_doctor: Mapped[bool] = mapped_column(Boolean, default=False)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class CallSession(Base):
+    """Post-visit interactive phone / IVR continuity call session with strict intake truth rules."""
+
+    __tablename__ = "call_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "namespace IN ('clinical', 'demo')",
+            name="ck_call_namespace",
+        ),
+        CheckConstraint(
+            "outcome IN ('pending', 'awaiting_readback', 'confirmed_taken', 'explicitly_missed', 'not_yet_taken', 'unresolved_ambiguous', 'callback_requested', 'silence_no_answer')",
+            name="ck_call_outcome",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    namespace: Mapped[str] = mapped_column(String(16), default="clinical", index=True)
+    clinic_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    care_profile_id: Mapped[str] = mapped_column(String(36), index=True)
+    call_type: Mapped[str] = mapped_column(String(32), default="demo_check_in")
+    identity_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    current_step: Mapped[str] = mapped_column(String(32), default="identity_check")
+    regimen_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    dose_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(32), default="pending")
+    pending_confirmation: Mapped[bool] = mapped_column(Boolean, default=False)
+    transcript_summary: Mapped[str] = mapped_column(String(255), default="")
+    last_event_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class WebhookReplayEvent(Base):
+    """Replay/deduplication ledger for inbound telephony and messaging webhooks."""
+
+    __tablename__ = "webhook_replay_events"
+    __table_args__ = (
+        UniqueConstraint("provider", "event_id", name="uq_webhook_provider_event"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    provider: Mapped[str] = mapped_column(String(32), index=True)
+    event_id: Mapped[str] = mapped_column(String(120), index=True)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class RefillRequest(Base):
+    """Next Milestone Schema: Simulated refill tracking preserving uncertainty, consent & licensing gates."""
+
+    __tablename__ = "refill_requests"
+    __table_args__ = (
+        CheckConstraint("item_kind IN ('medication', 'supply')", name="ck_refill_item_kind"),
+        CheckConstraint(
+            "status IN ('early_reminder', 'requested', 'clinic_review', 'new_rx_required', 'pharmacy_verified', 'ready_eta', 'patient_confirmed', 'closed')",
+            name="ck_refill_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    care_profile_id: Mapped[str] = mapped_column(
+        ForeignKey("care_profiles.id", ondelete="CASCADE"), index=True
+    )
+    clinic_id: Mapped[str | None] = mapped_column(
+        ForeignKey("clinics.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    regimen_id: Mapped[str | None] = mapped_column(
+        ForeignKey("medication_regimens.id", ondelete="SET NULL"), nullable=True
+    )
+    prescription_id: Mapped[str | None] = mapped_column(
+        ForeignKey("prescriptions.id", ondelete="SET NULL"), nullable=True
+    )
+    reported_stock_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_run_out_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    uncertainty_note: Mapped[str] = mapped_column(
+        String(255), default="Estimate depends on patient-reported stock and verified adherence."
+    )
+    item_kind: Mapped[str] = mapped_column(String(16), default="medication")
+    status: Mapped[str] = mapped_column(String(24), default="early_reminder")
+    pharmacy_license_id: Mapped[str] = mapped_column(String(64), default="")
+    pharmacy_eta_text: Mapped[str] = mapped_column(String(120), default="")
+    requested_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    reviewed_by_doctor_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    confirmed_by_patient_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 

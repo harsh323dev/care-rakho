@@ -1,10 +1,13 @@
 """CareMemory longitudinal health passport timeline with explicit provenance."""
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit import record_audit_log
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.security import resolve_actor_user_id
 from app.db.models import AuditLog, ChannelEvent, Prescription, SafetyAlert, SymptomLog
 from app.modules.carecircle.permissions import assert_profile_access
 
@@ -14,13 +17,25 @@ router = APIRouter(prefix="/api/v1/profiles", tags=["carememory"])
 @router.get("/{care_profile_id}/timeline")
 async def get_care_memory_timeline(
     care_profile_id: str,
-    actor_user_id: str = Query(...),
+    request: Request,
+    actor_user_id: str = Query(default=""),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Return longitudinal patient history distinguishing verified, patient-reported, and draft records."""
+    resolved_actor = resolve_actor_user_id(request, settings, actor_user_id)
     await assert_profile_access(
-        db, actor_user_id, care_profile_id, required_permission="can_view_adherence"
+        db, resolved_actor, care_profile_id, required_permission="can_view_adherence"
     )
+    await record_audit_log(
+        db,
+        actor_user_id=resolved_actor,
+        care_profile_id=care_profile_id,
+        action="view_care_memory_timeline",
+        resource_type="care_profile",
+        resource_id=care_profile_id,
+    )
+    await db.commit()
 
     prescriptions = list(
         (

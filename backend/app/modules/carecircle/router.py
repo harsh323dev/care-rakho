@@ -16,6 +16,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
@@ -28,6 +29,13 @@ from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.mailer import EmailDeliveryResult, send_caregiver_invite_email
+from app.core.security import (
+    ALLOWED_MOMENT_EXTENSIONS,
+    ALLOWED_MOMENT_MIME_PREFIXES,
+    MAX_MOMENT_UPLOAD_BYTES,
+    resolve_actor_user_id,
+    sanitize_and_validate_upload,
+)
 from app.core.telegram_client import (
     ensure_telegram_bot_metadata,
     get_effective_telegram_username,
@@ -786,11 +794,14 @@ def _serialize_moment(m: FamilyMoment) -> dict[str, object]:
 @router.get("/profiles/{care_profile_id}/moments")
 async def list_family_moments(
     care_profile_id: str,
-    actor_user_id: str = Query(...),
+    request: Request,
+    actor_user_id: str = Query(default=""),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """List shared family stories, songs, 1-min videos & active reunion reminder for a CareCircle."""
-    await _assert_circle_participant(db, actor_user_id, care_profile_id)
+    resolved_actor = resolve_actor_user_id(request, settings, actor_user_id)
+    await _assert_circle_participant(db, resolved_actor, care_profile_id)
     rows = list(
         (
             await db.scalars(
@@ -812,7 +823,8 @@ async def list_family_moments(
 @router.post("/profiles/{care_profile_id}/moments", status_code=status.HTTP_201_CREATED)
 async def create_family_moment(
     care_profile_id: str,
-    actor_user_id: str = Form(...),
+    request: Request,
+    actor_user_id: str = Form(""),
     mood: str = Form("happy"),
     prompt_text: str = Form(""),
     story_text: str = Form(""),
@@ -823,8 +835,9 @@ async def create_family_moment(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Save a parent/family story, day update, or 1-min song/video clip and notify CareCircle."""
-    profile, actor = await _assert_circle_participant(db, actor_user_id, care_profile_id)
-    clean_story = story_text.strip()
+    resolved_actor = resolve_actor_user_id(request, settings, actor_user_id)
+    profile, actor = await _assert_circle_participant(db, resolved_actor, care_profile_id)
+    clean_story = story_text.strip()[:2000]
     clean_song = song_or_memory_title.strip()[:160]
     clean_mood = mood.strip().lower() if mood.strip().lower() in {"happy", "grateful", "missing_family", "calm"} else "happy"
 
@@ -833,24 +846,29 @@ async def create_family_moment(
     media_path = ""
     if media_file is not None and media_file.filename:
         raw_bytes = await media_file.read()
-        if len(raw_bytes) > 15 * 1024 * 1024:
-            raise HTTPException(
-                status_code=413,
-                detail="Clip is over 15 MB. Keep audio/video moments around 1 minute so family can stream smoothly.",
-            )
-        if raw_bytes:
-            safe_name = Path(media_file.filename).name
-            ctype = (media_file.content_type or "").lower()
-            if ctype.startswith("audio/") or safe_name.lower().endswith((".mp3", ".wav", ".ogg", ".m4a")):
-                media_kind = "audio"
-            elif ctype.startswith("video/") or safe_name.lower().endswith((".mp4", ".webm", ".mov", ".m4v")):
-                media_kind = "video"
-            else:
-                media_kind = "audio"
-            target = settings.upload_path() / f"moment_{uuid4().hex[:10]}_{safe_name}"
-            target.write_bytes(raw_bytes)
-            media_filename = safe_name[:255]
-            media_path = str(target)[:500]
+        safe_name = sanitize_and_validate_upload(
+            file_bytes=raw_bytes,
+            filename=media_file.filename,
+            content_type=media_file.content_type,
+            allowed_extensions=ALLOWED_MOMENT_EXTENSIONS,
+            allowed_mime_prefixes=ALLOWED_MOMENT_MIME_PREFIXES,
+            max_bytes=MAX_MOMENT_UPLOAD_BYTES,
+            default_ext=".webm",
+        )
+        ctype = (media_file.content_type or "").lower()
+        if ctype.startswith("audio/") or safe_name.lower().endswith((".mp3", ".wav", ".ogg", ".m4a")):
+            media_kind = "audio"
+        elif ctype.startswith("video/") or safe_name.lower().endswith((".mp4", ".webm", ".mov", ".m4v")):
+            media_kind = "video"
+        else:
+            media_kind = "audio"
+        upload_dir = settings.upload_path().resolve()
+        target = (upload_dir / f"moment_{uuid4().hex[:10]}_{safe_name}").resolve()
+        if not target.is_relative_to(upload_dir):
+            raise HTTPException(status_code=400, detail="Invalid upload target.")
+        target.write_bytes(raw_bytes)
+        media_filename = safe_name[:255]
+        media_path = str(target)[:500]
 
     if not clean_story and not clean_song and media_kind == "none":
         raise HTTPException(
@@ -938,14 +956,26 @@ async def create_family_moment(
 @router.get("/moments/{moment_id}/media")
 async def stream_family_moment_media(
     moment_id: str,
-    actor_user_id: str = Query(...),
+    request: Request,
+    actor_user_id: str = Query(default=""),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> Response:
     """Stream uploaded audio song or 1-min video clip to authorized CareCircle members."""
+    resolved_actor = resolve_actor_user_id(request, settings, actor_user_id)
     moment = await db.get(FamilyMoment, moment_id)
     if moment is None or not moment.media_path:
         raise HTTPException(status_code=404, detail="Media moment not found.")
-    await _assert_circle_participant(db, actor_user_id, moment.care_profile_id)
+    await _assert_circle_participant(db, resolved_actor, moment.care_profile_id)
+    await record_audit_log(
+        db,
+        actor_user_id=resolved_actor,
+        care_profile_id=moment.care_profile_id,
+        action="download_family_moment_media",
+        resource_type="family_moment",
+        resource_id=moment.id,
+    )
+    await db.commit()
     path = Path(moment.media_path)
     if not path.exists():
         raise HTTPException(status_code=404, detail="Media file is no longer available on disk.")

@@ -10,8 +10,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +19,12 @@ from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.mailer import send_password_reset_email
+from app.core.security import (
+    clear_auth_cookies,
+    enforce_rate_limit,
+    extract_verified_session,
+    set_auth_cookies,
+)
 from app.core.telegram_client import (
     load_persisted_telegram_config,
     normalize_channel_handle_variants,
@@ -44,15 +50,16 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 class RegisterRequest(BaseModel):
     """Create a real CareRakho user account and initial patient health profile."""
 
-    display_name: str
-    email: str
-    password: str
-    age: int = 35
-    preferred_language: str = "hinglish"
-    phone_masked: str = ""
+    display_name: str = Field(..., max_length=120)
+    email: str = Field(..., max_length=160)
+    password: str = Field(..., max_length=128)
+    age: int = Field(default=35, ge=1, le=120)
+    preferred_language: str = Field(default="hinglish", max_length=16)
+    phone_masked: str = Field(default="", max_length=160)
     conditions: list[str] = []
     allergies: list[str] = []
-    emergency_contact: str = "112"
+    emergency_contact: str = Field(default="112", max_length=64)
+    set_cookie: bool = False
 
 
 class LoginRequest(BaseModel):
@@ -60,6 +67,7 @@ class LoginRequest(BaseModel):
 
     email: str
     password: str
+    set_cookie: bool = False
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -74,6 +82,7 @@ class ResetPasswordRequest(BaseModel):
     email: str
     reset_code: str
     new_password: str
+    set_cookie: bool = False
 
 
 class ChannelPinRequest(BaseModel):
@@ -89,6 +98,7 @@ class ChannelPinLoginRequest(BaseModel):
     channel: str = "whatsapp"
     sender_handle: str = ""
     pin: str
+    set_cookie: bool = False
 
 
 
@@ -130,10 +140,19 @@ def _slugify(value: str) -> str:
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 async def register_user(
     payload: RegisterRequest,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Register a new real user with their own CareProfile and optional allergies."""
+    enforce_rate_limit(
+        request,
+        settings,
+        bucket="auth_register",
+        limit=settings.rate_limit_auth_max,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
     clean_email = payload.email.strip().lower()
     if "@" not in clean_email or len(clean_email) < 5:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
@@ -245,8 +264,12 @@ async def register_user(
     await db.commit()
 
     token = _sign_token(user.id, user.slug, settings.app_secret_key)
+    csrf_token = secrets.token_urlsafe(24)
+    if payload.set_cookie:
+        set_auth_cookies(response, token, csrf_token, settings)
     return {
         "token": token,
+        "csrf_token": csrf_token,
         "user": {
             "id": user.id,
             "slug": user.slug,
@@ -261,13 +284,26 @@ async def register_user(
 @router.post("/login")
 async def login_user(
     payload: LoginRequest,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Verify email/password and return signed CareRakho session token."""
+    """Verify email/password and return signed CareRakho session token + HttpOnly cookie."""
     clean_email = payload.email.strip().lower()
+    enforce_rate_limit(
+        request,
+        settings,
+        bucket="auth_login",
+        limit=settings.rate_limit_auth_max,
+        window_seconds=settings.rate_limit_window_seconds,
+        actor_id=hashlib.sha256(clean_email.encode("utf-8")).hexdigest()[:16] if clean_email else "anon",
+    )
     cred = await db.scalar(select(UserCredential).where(UserCredential.email == clean_email))
+    # Always run PBKDF2 timing work even on unknown accounts to prevent timing/existence oracle
+    dummy_salt = "00000000000000000000000000000000"
     if cred is None:
+        _hash_password(payload.password, dummy_salt)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
     computed = _hash_password(payload.password, cred.salt)
@@ -276,11 +312,15 @@ async def login_user(
 
     user = await db.get(User, cred.user_id)
     if user is None:
-        raise HTTPException(status_code=401, detail="Account not found.")
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
 
     token = _sign_token(user.id, user.slug, settings.app_secret_key)
+    csrf_token = secrets.token_urlsafe(24)
+    if payload.set_cookie:
+        set_auth_cookies(response, token, csrf_token, settings)
     return {
         "token": token,
+        "csrf_token": csrf_token,
         "user": {
             "id": user.id,
             "slug": user.slug,
@@ -291,13 +331,47 @@ async def login_user(
     }
 
 
+@router.post("/cookie-session")
+async def issue_cookie_session(
+    request: Request,
+    response: Response,
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Bind a verified Bearer session into an HttpOnly cookie + CSRF double-submit token."""
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if not auth_header.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Bearer token required to bind cookie session.")
+    raw_token = auth_header.split(" ", 1)[1].strip()
+    claims = verify_token(raw_token, settings.app_secret_key)
+    if claims is None or not claims.get("sub"):
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+    csrf_token = secrets.token_urlsafe(24)
+    set_auth_cookies(response, raw_token, csrf_token, settings)
+    return {"ok": True, "csrf_token": csrf_token}
+
+
+@router.post("/logout")
+async def logout_user(response: Response) -> dict[str, bool]:
+    """Clear HttpOnly session and CSRF cookies."""
+    clear_auth_cookies(response)
+    return {"ok": True}
+
+
 @router.post("/forgot-password")
 async def request_password_reset(
     payload: ForgotPasswordRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Generate a 15-minute salted reset code and deliver it via Resend/SMTP (or Telegram fallback)."""
+    enforce_rate_limit(
+        request,
+        settings,
+        bucket="auth_forgot_password",
+        limit=settings.rate_limit_auth_max,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
     clean_email = payload.email.strip().lower()
     cred = await db.scalar(select(UserCredential).where(UserCredential.email == clean_email))
     if cred is None:
@@ -388,10 +462,19 @@ async def request_password_reset(
 @router.post("/reset-password")
 async def reset_password(
     payload: ResetPasswordRequest,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Verify a 6-digit reset code, store a fresh salted PBKDF2-SHA256 hash, and issue a session token."""
+    enforce_rate_limit(
+        request,
+        settings,
+        bucket="auth_reset_password",
+        limit=settings.rate_limit_auth_max,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
     clean_email = payload.email.strip().lower()
     if len(payload.new_password) < 6:
         raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
@@ -436,10 +519,14 @@ async def reset_password(
     await db.commit()
 
     token = _sign_token(user.id, user.slug, settings.app_secret_key)
+    csrf_token = secrets.token_urlsafe(24)
+    if payload.set_cookie:
+        set_auth_cookies(response, token, csrf_token, settings)
     return {
         "status": "ok",
         "message": "Password updated cleanly.",
         "token": token,
+        "csrf_token": csrf_token,
         "user": {
             "id": user.id,
             "slug": user.slug,
@@ -458,18 +545,16 @@ class UpdateProfileNameRequest(BaseModel):
 
 @router.get("/me")
 async def get_current_user(
+    request: Request,
     authorization: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Return the authenticated user represented by the Bearer token."""
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Missing bearer token.")
-    token = authorization.split(" ", 1)[1].strip()
-    claims = verify_token(token, settings.app_secret_key)
-    if claims is None:
-        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
-    user = await db.get(User, str(claims["sub"]))
+    """Return the authenticated user represented by Bearer token or HttpOnly session cookie."""
+    session = extract_verified_session(request, settings)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Missing or invalid session.")
+    user = await db.get(User, session.user_id)
     if user is None:
         raise HTTPException(status_code=401, detail="User not found.")
     return {
@@ -478,25 +563,24 @@ async def get_current_user(
             "slug": user.slug,
             "display_name": user.display_name,
             "preferred_language": user.preferred_language,
-        }
+        },
+        "auth_source": session.auth_source,
     }
 
 
 @router.patch("/me")
 async def update_current_user(
     payload: UpdateProfileNameRequest,
+    request: Request,
     authorization: str | None = Header(default=None),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Update the signed-in user's display name and self profile name."""
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Missing bearer token.")
-    token = authorization.split(" ", 1)[1].strip()
-    claims = verify_token(token, settings.app_secret_key)
-    if claims is None:
-        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
-    user = await db.get(User, str(claims["sub"]))
+    session = extract_verified_session(request, settings)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Missing or invalid session.")
+    user = await db.get(User, session.user_id)
     if user is None:
         raise HTTPException(status_code=401, detail="User not found.")
 
@@ -527,10 +611,18 @@ async def update_current_user(
 @router.post("/channel-pin/request")
 async def request_channel_pin(
     payload: ChannelPinRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Generate a 6-digit portal login PIN for a WhatsApp phone or Telegram handle, auto-onboarding if new."""
+    enforce_rate_limit(
+        request,
+        settings,
+        bucket="auth_channel_pin_request",
+        limit=settings.rate_limit_auth_max,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
     await load_persisted_telegram_config(db)
     raw_handle = payload.sender_handle.strip()
     clean_channel = (
@@ -704,10 +796,19 @@ async def request_channel_pin(
 @router.post("/channel-pin/login")
 async def login_with_channel_pin(
     payload: ChannelPinLoginRequest,
+    request: Request,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Verify 6-digit PIN requested via WhatsApp/Telegram and return authenticated session."""
+    enforce_rate_limit(
+        request,
+        settings,
+        bucket="auth_channel_pin_login",
+        limit=settings.rate_limit_auth_max,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
     raw_handle = payload.sender_handle.strip()
     clean_channel = (
         payload.channel.strip().lower() if payload.channel in {"whatsapp", "telegram"} else "whatsapp"
@@ -818,8 +919,12 @@ async def login_with_channel_pin(
     await db.commit()
 
     token = _sign_token(user.id, user.slug, settings.app_secret_key)
+    csrf_token = secrets.token_urlsafe(24)
+    if payload.set_cookie:
+        set_auth_cookies(response, token, csrf_token, settings)
     return {
         "token": token,
+        "csrf_token": csrf_token,
         "user": {
             "id": user.id,
             "slug": user.slug,

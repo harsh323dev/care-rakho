@@ -29,6 +29,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.security import (
+    claim_webhook_event,
+    verify_meta_whatsapp_signature,
+    verify_telegram_webhook_authenticity,
+    verify_twilio_signature,
+)
 from app.core.telegram_client import (
     CARERAKHO_REPLY_KEYBOARD,
     answer_telegram_callback,
@@ -1608,12 +1614,18 @@ async def telegram_webhook(
 ) -> dict[str, object]:
     """Receive real Telegram Bot updates (callbacks, videos, voice, Rx photos, text) and reply cleanly."""
     explicit_token = (bot_token or token or "").strip()
+    effective_token = get_effective_telegram_token(settings, explicit_token)
+    verify_telegram_webhook_authenticity(request, settings, explicit_token, effective_token)
     try:
         update = await request.json()
     except Exception:
         return {"ok": True, "ignored": True}
 
-    effective_token = get_effective_telegram_token(settings, explicit_token)
+    update_id = update.get("update_id")
+    if update_id is not None:
+        fresh = await claim_webhook_event(db, provider="telegram", event_id=str(update_id))
+        if not fresh:
+            return {"ok": True, "duplicate_ignored": True}
     if update.get("callback_query"):
         try:
             if explicit_token:
@@ -2298,10 +2310,21 @@ async def whatsapp_inbound_webhook(
 ):
     """Receive WhatsApp messages from either Meta WhatsApp Cloud API (JSON) or Twilio WhatsApp Sandbox (Form)."""
     content_type = request.headers.get("content-type", "").lower()
+    raw_body = await request.body()
 
     # 1. Twilio WhatsApp Sandbox support (x-www-form-urlencoded)
     if "form" in content_type:
         form_data = await request.form()
+        twilio_sig = (request.headers.get("x-twilio-signature") or "").strip()
+        if settings.twilio_auth_token.strip() or twilio_sig or settings.environment.strip().lower() == "production":
+            params = {str(k): str(v) for k, v in form_data.items()}
+            if not verify_twilio_signature(
+                str(request.url), params, twilio_sig, settings.twilio_auth_token.strip()
+            ):
+                raise HTTPException(status_code=403, detail="Invalid or missing Twilio webhook signature.")
+        msg_sid = str(form_data.get("MessageSid") or "").strip()
+        if msg_sid and not await claim_webhook_event(db, provider="twilio_whatsapp", event_id=msg_sid):
+            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="application/xml")
         from_raw = str(form_data.get("From") or "")
         from_num = from_raw.replace("whatsapp:", "").strip() or "whatsapp-user"
         body_text = str(form_data.get("Body") or "").strip()
@@ -2350,12 +2373,19 @@ async def whatsapp_inbound_webhook(
         return Response(content=twiml_reply, media_type="application/xml")
 
     # 2. Meta WhatsApp Cloud API (JSON payload)
+    meta_sig = (request.headers.get("x-hub-signature-256") or "").strip()
+    if settings.whatsapp_app_secret.strip() or meta_sig or settings.environment.strip().lower() == "production":
+        if not verify_meta_whatsapp_signature(raw_body, meta_sig, settings.whatsapp_app_secret.strip()):
+            raise HTTPException(status_code=403, detail="Invalid or missing Meta WhatsApp webhook signature.")
     payload = await request.json()
     entries = payload.get("entry") or []
     for entry in entries:
         for change in entry.get("changes") or []:
             value = change.get("value") or {}
             for msg in value.get("messages") or []:
+                msg_id = str(msg.get("id") or "").strip()
+                if msg_id and not await claim_webhook_event(db, provider="meta_whatsapp", event_id=msg_id):
+                    continue
                 from_num = str(msg.get("from") or "whatsapp-user")
                 profile, owner_id, is_new = await _resolve_channel_user_and_profile(
                     db, "whatsapp", from_num, care_profile_id

@@ -18,6 +18,35 @@ class Settings(BaseSettings):
     demo_auto_seed: bool = False
     app_secret_key: str = "carerakho-open-source-local-dev-signing-key"
     frontend_public_url: str = "https://care-rakho.vercel.app"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    trust_proxy_headers: bool = False
+    redis_url: str = ""
+
+    # Server-enforced initial rate limits (independent of feature flags)
+    rate_limit_window_seconds: int = 60
+    rate_limit_auth_max: int = 10
+    rate_limit_demo_max: int = 30
+    rate_limit_message_max: int = 20
+
+    # Optional messaging & webhook verification secrets
+    telegram_bot_token: str = ""
+    telegram_bot_username: str = ""
+    telegram_webhook_secret: str = ""
+    whatsapp_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_app_secret: str = ""
+    whatsapp_verify_token: str = "carerakho-verify"
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+
+    def cors_allow_origins_list(self) -> list[str]:
+        """Return explicit CORS origin allowlist (never wildcard '*' with credentials)."""
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        pub = self.frontend_public_url.strip().rstrip("/")
+        if pub and pub not in origins:
+            origins.append(pub)
+        return origins or ["http://localhost:3000"]
 
     # Email delivery (Resend HTTPS API or standard SMTP for password reset codes)
     resend_api_key: str = ""
@@ -38,15 +67,7 @@ class Settings(BaseSettings):
     flagsmith_server_key: str = "AzqdETgWUj9MFmw77XHJg8"
     flagsmith_api_url: str = "https://edge.api.flagsmith.com/api/v1/"
 
-    # Optional messaging & voice-call channels (zero-key simulator works without these)
-    telegram_bot_token: str = ""
-    telegram_bot_username: str = ""
-    whatsapp_token: str = ""
-    whatsapp_phone_number_id: str = ""
-    whatsapp_verify_token: str = "carerakho-verify"
-    twilio_account_sid: str = ""
-    twilio_auth_token: str = ""
-    twilio_from_number: str = ""
+    # Optional email delivery above; skip duplicate channel fields below
 
     def upload_path(self) -> Path:
         """Ensure and return the local upload storage directory."""

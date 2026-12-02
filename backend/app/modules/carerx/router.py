@@ -4,10 +4,19 @@ import hashlib
 import json
 import re
 from datetime import UTC, date, datetime
-from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +24,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit_log
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.security import (
+    ALLOWED_RX_EXTENSIONS,
+    ALLOWED_RX_MIME_PREFIXES,
+    MAX_RX_UPLOAD_BYTES,
+    resolve_actor_user_id,
+    sanitize_and_validate_upload,
+)
 from app.data.knowledge_base import (
     load_pmbi_catalog,
     lookup_pmbi_jan_aushadhi_note,
@@ -439,22 +455,33 @@ async def _learn_ocr_corrections(
 @router.post("/profiles/{care_profile_id}/prescriptions/upload")
 async def upload_prescription(
     care_profile_id: str,
-    actor_user_id: str = Form(...),
+    request: Request,
+    actor_user_id: str = Form(""),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     """Preserve original Rx document, extract medicines via multi-stage OCR, and log training pair."""
+    resolved_actor = resolve_actor_user_id(request, settings, actor_user_id)
     await assert_profile_access(
-        db, actor_user_id, care_profile_id, required_permission="can_verify_rx"
+        db, resolved_actor, care_profile_id, required_permission="can_verify_rx"
     )
     file_bytes = await file.read()
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    safe_name = sanitize_and_validate_upload(
+        file_bytes=file_bytes,
+        filename=file.filename,
+        content_type=file.content_type,
+        allowed_extensions=ALLOWED_RX_EXTENSIONS,
+        allowed_mime_prefixes=ALLOWED_RX_MIME_PREFIXES,
+        max_bytes=MAX_RX_UPLOAD_BYTES,
+        default_ext=".png",
+    )
 
     checksum = hashlib.sha256(file_bytes).hexdigest()
-    safe_name = Path(file.filename or "prescription.bin").name
-    stored_path = settings.upload_path() / f"{checksum[:12]}_{safe_name}"
+    upload_dir = settings.upload_path().resolve()
+    stored_path = (upload_dir / f"{checksum[:12]}_{safe_name}").resolve()
+    if not stored_path.is_relative_to(upload_dir):
+        raise HTTPException(status_code=400, detail="Invalid file path.")
     stored_path.write_bytes(file_bytes)
 
     doc = Document(
@@ -464,7 +491,7 @@ async def upload_prescription(
         storage_path=str(stored_path),
         sha256=checksum,
         provenance="patient_reported",
-        uploaded_by_user_id=actor_user_id,
+        uploaded_by_user_id=resolved_actor,
     )
     db.add(doc)
     await db.flush()
@@ -480,7 +507,7 @@ async def upload_prescription(
     rx = await _create_pending_rx_from_drafts(
         db,
         care_profile_id=care_profile_id,
-        actor_user_id=actor_user_id,
+        actor_user_id=resolved_actor,
         document_id=doc.id,
         doctor_name=extraction.doctor_name,
         clinic_name=extraction.clinic_name,

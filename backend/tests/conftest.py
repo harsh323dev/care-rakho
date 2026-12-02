@@ -15,6 +15,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.database import Base, get_db  # noqa: E402
+from app.core.security import rate_limiter  # noqa: E402
 from app.db.seed import seed_demo_data  # noqa: E402
 from app.main import create_app  # noqa: E402
 
@@ -22,6 +23,7 @@ from app.main import create_app  # noqa: E402
 @pytest_asyncio.fixture()
 async def api_client(tmp_path: Path) -> AsyncGenerator[AsyncClient, None]:
     """Yield an AsyncClient backed by a fresh seeded temporary SQLite database."""
+    rate_limiter.reset()
     db_file = tmp_path / "test_carerakho.db"
     upload_dir = tmp_path / "uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
