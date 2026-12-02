@@ -17,14 +17,17 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Stethoscope,
   Unlink,
   Users,
 } from "lucide-react";
 import { AuthModal, AuthPanel } from "@/components/AuthModal";
 import { ChannelsTab } from "@/components/ChannelsTab";
+import { ClinicPortalTab } from "@/components/ClinicPortalTab";
 import { FamilyTab } from "@/components/FamilyTab";
 import { MedsTab } from "@/components/MedsTab";
 import { Modal } from "@/components/Modal";
+import { SampleContinuityDemo } from "@/components/SampleContinuityDemo";
 import { VoiceTab } from "@/components/VoiceTab";
 import { useFlagsmith } from "@/lib/useFlagsmith";
 import {
@@ -50,7 +53,7 @@ import type {
   VoiceTurnResponse,
 } from "@/lib/types";
 
-type ActiveTab = "voice" | "meds" | "family" | "channels";
+type ActiveTab = "voice" | "meds" | "family" | "channels" | "clinic";
 
 export function CareRakhoApp() {
   const [language, setLanguage] = useState<AppLanguage>("hinglish");
@@ -1346,6 +1349,17 @@ export function CareRakhoApp() {
             >
               <Users className="h-4 w-4" /> CareCircle
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("clinic")}
+              className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl px-5 text-sm font-bold transition shadow-2xs ${
+                activeTab === "clinic"
+                  ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/15"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              <Stethoscope className="h-4 w-4" /> Clinic Portal
+            </button>
           </nav>
         )}
       </header>
@@ -1368,8 +1382,10 @@ export function CareRakhoApp() {
             Loading CareRakho...
           </div>
         ) : !isAuthenticated ? (
-          /* Everyday Family Onboarding & Viral Share Landing */
-          <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
+          /* Primary No-Login Sample Continuity Walkthrough + Sign-In */
+          <div className="space-y-6">
+            <SampleContinuityDemo />
+            <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
             <section className="space-y-4 rounded-[32px] border border-teal-200/80 bg-gradient-to-br from-teal-800 via-teal-700 to-emerald-800 p-6 text-white shadow-xl lg:col-span-6">
               <div className="inline-flex items-center gap-2 rounded-full bg-white/15 px-3 py-1 text-xs font-bold text-teal-50">
                 <ShieldCheck className="h-4 w-4 text-emerald-300" /> Your Personal Healthcare Companion
@@ -1449,6 +1465,7 @@ export function CareRakhoApp() {
                 onAuthenticated={handleAuthenticated}
               />
             </section>
+          </div>
           </div>
         ) : (
           <>
@@ -1657,6 +1674,13 @@ export function CareRakhoApp() {
                 onReactDailyConnect={handleReactDailyConnect}
               />
             )}
+
+            {activeTab === "clinic" && (
+              <ClinicPortalTab
+                selectedProfileId={selectedProfileId}
+                authToken={authToken}
+              />
+            )}
           </>
         )}
       </main>
@@ -1665,7 +1689,7 @@ export function CareRakhoApp() {
       {isAuthenticated && (
         <nav
           aria-label="Mobile navigation"
-          className="glass-panel fixed bottom-3 inset-x-3 z-40 mx-auto grid max-w-md grid-cols-4 rounded-3xl p-1.5 shadow-2xl backdrop-blur-xl sm:hidden"
+          className="glass-panel fixed bottom-3 inset-x-3 z-40 mx-auto grid max-w-md grid-cols-5 rounded-3xl p-1.5 shadow-2xl backdrop-blur-xl sm:hidden"
         >
           <button
             type="button"
@@ -1714,6 +1738,18 @@ export function CareRakhoApp() {
           >
             <Users className="h-4.5 w-4.5" />
             <span>CareCircle</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("clinic")}
+            className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-extrabold transition ${
+              activeTab === "clinic"
+                ? "bg-gradient-to-r from-teal-700 to-emerald-700 text-white shadow-md shadow-teal-900/20"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Stethoscope className="h-4.5 w-4.5" />
+            <span>Clinic</span>
           </button>
         </nav>
       )}
