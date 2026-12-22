@@ -9,7 +9,7 @@ Timeline per due DoseEvent:
 """
 
 import re
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,11 +29,11 @@ from app.db.models import (
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-STAGE_ORDER = (
-    "pre_15m",
-    "platform_due",
-    "auto_call_30m",
-    "caretaker_call_60m",
+STAGE_OFFSETS = (
+    ("caretaker_call_60m", 60),
+    ("auto_call_30m", 30),
+    ("platform_due", 0),
+    ("pre_15m", -15),
 )
 
 
@@ -140,11 +140,9 @@ async def execute_escalation_stage(
     twiml_callback=None,
 ) -> dict[str, object]:
     """Execute one concrete reminder/escalation stage and persist events & alerts."""
-    today_str = date.today().isoformat()
     app_url = settings.frontend_public_url.rstrip("/")
-    dose_ids = [d.id for d in pending_doses]
-    for did in dose_ids:
-        await _mark_stage_ran(db, today_str, did, stage)
+    for dose in pending_doses:
+        await _mark_stage_ran(db, dose.scheduled_date.isoformat(), dose.id, stage)
 
     if stage == "pre_15m":
         msg = (
@@ -328,6 +326,40 @@ async def execute_escalation_stage(
     }
 
 
+def pending_doses_on(day: date):
+    return select(DoseEvent).where(
+        DoseEvent.scheduled_date == day,
+        DoseEvent.status.in_(["scheduled", "unconfirmed_intake"]),
+    )
+
+
+async def next_escalation_check(db: AsyncSession, now: datetime) -> datetime:
+    """Find the next outstanding stage, with an hourly refresh for external writes."""
+    day = now.date()
+    midnight = datetime.combine(day, time.min, tzinfo=IST)
+    next_check = min(now + timedelta(hours=1), midnight + timedelta(days=1))
+    doses = (await db.scalars(pending_doses_on(day))).all()
+    if not doses:
+        return next_check
+
+    prefix = f"esc:{day.isoformat()}:"
+    completed = set(
+        (await db.scalars(select(AppSetting.key).where(AppSetting.key.startswith(prefix)))).all()
+    )
+    next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    for dose in doses:
+        due = midnight + timedelta(
+            minutes=parse_dose_due_minutes(dose.scheduled_time_label, dose.slot_label)
+        )
+        for stage, offset in STAGE_OFFSETS:
+            if f"{prefix}{dose.id}:{stage}" in completed or (offset < 0 and now >= due):
+                continue
+            # An overdue stage may remain after catch-up advanced a more urgent stage.
+            eligible_at = due + timedelta(minutes=offset)
+            next_check = min(next_check, max(next_minute, eligible_at))
+    return next_check
+
+
 async def evaluate_due_escalations(
     db: AsyncSession,
     settings: Settings,
@@ -342,10 +374,7 @@ async def evaluate_due_escalations(
     today = current.date()
     today_str = today.isoformat()
 
-    dose_stmt = select(DoseEvent).where(
-        DoseEvent.scheduled_date == today,
-        DoseEvent.status.in_(["scheduled", "unconfirmed_intake"]),
-    )
+    dose_stmt = pending_doses_on(today)
     if care_profile_id:
         dose_stmt = dose_stmt.where(DoseEvent.care_profile_id == care_profile_id)
     doses = list((await db.scalars(dose_stmt)).all())
@@ -376,14 +405,12 @@ async def evaluate_due_escalations(
                 else dose.slot_label
             )
             stage_to_run: str | None = None
-            if delta >= 60 and not await _stage_already_ran(db, today_str, dose.id, "caretaker_call_60m"):
-                stage_to_run = "caretaker_call_60m"
-            elif delta >= 30 and not await _stage_already_ran(db, today_str, dose.id, "auto_call_30m"):
-                stage_to_run = "auto_call_30m"
-            elif delta >= 0 and not await _stage_already_ran(db, today_str, dose.id, "platform_due"):
-                stage_to_run = "platform_due"
-            elif -15 <= delta < 0 and not await _stage_already_ran(db, today_str, dose.id, "pre_15m"):
-                stage_to_run = "pre_15m"
+            for stage, offset in STAGE_OFFSETS:
+                if delta < offset or (offset < 0 and delta >= 0):
+                    continue
+                if not await _stage_already_ran(db, today_str, dose.id, stage):
+                    stage_to_run = stage
+                    break
 
             if stage_to_run:
                 res = await execute_escalation_stage(
